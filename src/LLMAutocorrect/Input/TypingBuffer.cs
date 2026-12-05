@@ -130,6 +130,23 @@ public sealed class TypingBuffer
         }
     }
 
+    internal bool TryReplaceTracked(long expectedVersion, string originalBuffer, string originalTarget,
+        string replacement, long resultingVersion)
+    {
+        lock (_gate)
+        {
+            var current = _text.ToString();
+            if (_version != expectedVersion || !_synchronized ||
+                !originalBuffer.EndsWith(originalTarget, StringComparison.Ordinal) ||
+                !current.StartsWith(originalBuffer, StringComparison.Ordinal)) return false;
+            var offset = originalBuffer.Length - originalTarget.Length;
+            _text.Remove(offset, originalTarget.Length).Insert(offset, replacement);
+            _version = resultingVersion;
+            TrimUnsafe();
+            return true;
+        }
+    }
+
     private void EnsureNewSegment()
     {
         if (_synchronized) return;

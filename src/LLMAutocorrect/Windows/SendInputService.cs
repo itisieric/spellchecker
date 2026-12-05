@@ -14,12 +14,15 @@ internal enum TextReplacementResult
     ClipboardUnavailable,
     SelectionUnavailable,
     PasteFailed,
-    EditorUnavailable
+    EditorUnavailable,
+    InputBusy,
+    KeysHeld,
+    RangeUnavailable
 }
 
 internal enum EditorTextMatch { Match, Mismatch, Unavailable }
 
-public sealed class SendInputService
+public sealed partial class SendInputService
 {
     private const string ExcludeClipboardFormat = "ExcludeClipboardContentFromMonitorProcessing";
     private const int SelectionAttempts = 3;
@@ -27,13 +30,21 @@ public sealed class SendInputService
     private const int ClipboardAttempts = 5;
     private const int ClipboardRetryDelayMs = 20;
     private readonly PhysicalKeyState _physicalKeys;
+    private readonly TypingProtection? _typingProtection;
+    private readonly InputVersionClock? _inputClock;
     private int _isInjecting;
     private string? _lastFailureDiagnostic;
     public bool IsInjecting => Volatile.Read(ref _isInjecting) != 0;
     public string? LastFailureDiagnostic => Volatile.Read(ref _lastFailureDiagnostic);
     public string PhysicalKeyDiagnostic => _physicalKeys.LastWaitDiagnostic;
 
-    public SendInputService(PhysicalKeyState? physicalKeys = null) => _physicalKeys = physicalKeys ?? new PhysicalKeyState();
+    public SendInputService(PhysicalKeyState? physicalKeys = null, TypingProtection? typingProtection = null,
+        InputVersionClock? inputClock = null)
+    {
+        _physicalKeys = physicalKeys ?? new PhysicalKeyState();
+        _typingProtection = typingProtection;
+        _inputClock = inputClock;
+    }
 
     public bool WaitForPhysicalKeysReleased() => _physicalKeys.WaitUntilReleased(TimeSpan.FromMilliseconds(750));
 
@@ -112,7 +123,37 @@ public sealed class SendInputService
         return mismatch ? EditorTextMatch.Mismatch : EditorTextMatch.Unavailable;
     }
 
-    public bool ReplacePreviousText(string original, string replacement, Func<bool>? canCommit = null)
+    public bool ReplacePreviousText(string original, string replacement, Func<bool>? canCommit = null, Action? onApplied = null)
+        => ReplacePreviousTextDetailed(original, replacement, canCommit, out _, onApplied) == TextReplacementResult.Applied;
+
+    internal TextReplacementResult ReplacePreviousTextDetailed(string original, string replacement,
+        Func<bool>? canCommit, out string diagnostic, Action? onApplied = null)
+    {
+        if (_typingProtection is not null)
+        {
+            var anchor = CaptureAnchor(original);
+            if (anchor is null)
+            {
+                diagnostic = "stage=protected-anchor-unavailable mutationAttempted=False";
+                Volatile.Write(ref _lastFailureDiagnostic, diagnostic);
+                return TextReplacementResult.RangeUnavailable;
+            }
+            return ReplaceAnchoredTextDetailed(anchor, replacement, string.Empty, canCommit ?? (() => true),
+                out diagnostic, onApplied);
+        }
+        var applied = ReplacePreviousTextLegacy(original, replacement, canCommit);
+        diagnostic = LastFailureDiagnostic ?? (applied ? "stage=applied" : "stage=editor-unavailable");
+        if (applied)
+        {
+            onApplied?.Invoke();
+            return TextReplacementResult.Applied;
+        }
+        if (ConfirmsOriginalTextChanged(diagnostic)) return TextReplacementResult.TextChanged;
+        return FailureOccurredBeforeMutation(diagnostic) ? TextReplacementResult.EditorUnavailable :
+            TextReplacementResult.PasteFailed;
+    }
+
+    private bool ReplacePreviousTextLegacy(string original, string replacement, Func<bool>? canCommit)
     {
         Interlocked.Exchange(ref _isInjecting, 1);
         Volatile.Write(ref _lastFailureDiagnostic, null);
@@ -158,8 +199,8 @@ public sealed class SendInputService
         finally { Interlocked.Exchange(ref _isInjecting, 0); }
     }
 
-    public bool InsertText(string text, Func<bool>? canCommit = null) =>
-        ReplacePreviousText(string.Empty, text, canCommit);
+    public bool InsertText(string text, Func<bool>? canCommit = null, Action? onApplied = null) =>
+        ReplacePreviousText(string.Empty, text, canCommit, onApplied);
 
     internal static bool CanSafelyRetry(string original, string? diagnostic)
     {
@@ -175,6 +216,7 @@ public sealed class SendInputService
         FailureOccurredBeforeMutation(diagnostic) &&
         diagnostic?.Contains("selection", StringComparison.OrdinalIgnoreCase) != true &&
         (diagnostic?.Contains("stage=text-suffix-mismatch", StringComparison.Ordinal) == true ||
+         diagnostic?.Contains("stage=protected-original-text-mismatch", StringComparison.Ordinal) == true ||
          diagnostic?.Contains("stage=value-suffix-mismatch", StringComparison.Ordinal) == true);
 
     internal static bool RecoverySucceeded(string? diagnostic) =>
@@ -184,6 +226,7 @@ public sealed class SendInputService
     internal static bool FailureOccurredBeforeMutation(string? diagnostic)
     {
         if (string.IsNullOrWhiteSpace(diagnostic)) return false;
+        if (diagnostic.Contains("mutationAttempted=True", StringComparison.OrdinalIgnoreCase)) return false;
         if (diagnostic.Contains("mutationAttempted=False", StringComparison.OrdinalIgnoreCase) ||
             diagnostic.Contains("refresh-exception", StringComparison.OrdinalIgnoreCase)) return true;
         if (diagnostic.Contains("paste", StringComparison.OrdinalIgnoreCase) ||
@@ -257,6 +300,24 @@ public sealed class SendInputService
     internal TextReplacementResult ReplaceTextRangeDetailed(AutomationElement element, TextPatternRange range,
         string original, string replacement, Func<bool>? canCommit, out string diagnostic)
     {
+        if (_typingProtection is not null)
+        {
+            EditorTextAnchor? anchor = null;
+            try
+            {
+                if (element.TryGetCurrentPattern(TextPattern.Pattern, out var raw) && raw is TextPattern textPattern)
+                {
+                    if (NormalizeNewlines(range.GetText(-1)) != NormalizeNewlines(original))
+                    { diagnostic = "stage=protected-original-text-mismatch mutationAttempted=False"; return TextReplacementResult.TextChanged; }
+                    anchor = CaptureAnchor(element, textPattern, range);
+                }
+            }
+            catch (Exception ex) when (IsEditorFailure(ex)) { }
+            if (anchor is null)
+            { diagnostic = "stage=protected-anchor-unavailable mutationAttempted=False"; return TextReplacementResult.RangeUnavailable; }
+            return ReplaceAnchoredTextDetailed(anchor, replacement, string.Empty, canCommit ?? (() => true),
+                out diagnostic, requireTrackedCaret: false);
+        }
         diagnostic = "stage=not-started";
         Interlocked.Exchange(ref _isInjecting, 1);
         ClipboardSnapshot? clipboard = null;
@@ -730,15 +791,20 @@ public sealed class SendInputService
         return NativeMethods.GetGUIThreadInfo(0, ref info) ? info.Focus : IntPtr.Zero;
     }
 
-    private static bool SelectionMatches(TextPattern pattern, string expected)
+    private static bool SelectionMatches(TextPattern pattern, string expected, string? exactPrefix = null)
     {
         var selections = pattern.GetSelection();
         return selections.Length == 1 &&
-               string.Equals(NormalizeNewlines(selections[0].GetText(-1)), expected, StringComparison.Ordinal);
+               string.Equals(NormalizeNewlines(selections[0].GetText(-1)), expected, StringComparison.Ordinal) &&
+               // Chromium contenteditable can represent the same character offset
+               // with endpoint IDs in adjacent accessibility nodes. Verify the
+               // exact document prefix, which still rejects matching text elsewhere.
+               (exactPrefix is null || ((expected.Length != 0 || IsCollapsed(selections[0])) &&
+                   CaretHasPrefix(pattern, selections[0], exactPrefix)));
     }
 
     private static bool SelectRangeAndConfirm(AutomationElement element, TextPattern pattern, TextPatternRange range,
-        string expected, Func<bool>? canCommit, bool restoreFocus, out string diagnostic)
+        string expected, Func<bool>? canCommit, bool restoreFocus, out string diagnostic, string? exactPrefix = null)
     {
         var attempts = 0;
         for (; attempts < SelectionAttempts; attempts++)
@@ -753,7 +819,7 @@ public sealed class SendInputService
             var deadline = Environment.TickCount64 + SelectionAttemptTimeoutMs;
             do
             {
-                if (SelectionMatches(pattern, expected))
+                if (SelectionMatches(pattern, expected, exactPrefix))
                 {
                     diagnostic = $"stage=selection confirmed attempts={attempts + 1}";
                     return true;
@@ -1230,28 +1296,38 @@ public sealed class SendInputService
         NativeMethods.SendMessageTimeout(window, message, value, IntPtr.Zero, 0x0002, 250, out _) != IntPtr.Zero;
 
     private static bool TryPrepareClipboard(string text, out ClipboardSnapshot? snapshot)
+        => TryPrepareClipboard(text, out snapshot, out _);
+
+    private static bool TryPrepareClipboard(string text, out ClipboardSnapshot? snapshot, out string diagnostic)
     {
         snapshot = null;
         System.Windows.IDataObject? original = null;
         var capturedOriginal = false;
+        var step = "dispatch";
+        var failure = "unavailable";
+        diagnostic = string.Empty;
         for (var attempt = 0; attempt < ClipboardAttempts; attempt++)
         {
             ClipboardSnapshot? prepared = null;
+            step = "dispatch";
             try
             {
                 var result = InvokeClipboard(() =>
                 {
                     if (!capturedOriginal)
                     {
+                        step = "snapshot";
                         original = CloneClipboardData(System.Windows.Clipboard.GetDataObject());
                         capturedOriginal = true;
                     }
+                    step = "write";
                     var data = new System.Windows.DataObject();
                     data.SetData(System.Windows.DataFormats.UnicodeText, text);
                     data.SetData(ExcludeClipboardFormat, new byte[] { 0 });
                     // Materialize the complete value now. Delayed rendering can expose only the
                     // first character when the clipboard owner is restored shortly after paste.
                     System.Windows.Clipboard.SetDataObject(data, true);
+                    step = "verify";
                     if (!System.Windows.Clipboard.ContainsText() ||
                         !string.Equals(System.Windows.Clipboard.GetText(), text, StringComparison.Ordinal))
                         return false;
@@ -1263,11 +1339,14 @@ public sealed class SendInputService
                     snapshot = prepared;
                     return true;
                 }
+                failure = "read-back-mismatch";
             }
-            catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or ExternalException or InvalidComObjectException) { }
+            catch (Exception ex) when (ex is COMException or ExternalException or InvalidComObjectException)
+            { failure = $"{ex.GetType().Name}:{ex.HResult:X8}"; }
             if (attempt + 1 < ClipboardAttempts) Thread.Sleep(ClipboardRetryDelayMs);
         }
         if (capturedOriginal) TryRestoreClipboard(new ClipboardSnapshot(original), text);
+        diagnostic = $"clipboardStep={step} clipboardFailure={failure} clipboardAttempts={ClipboardAttempts}";
         return false;
     }
 

@@ -78,7 +78,8 @@ public sealed class DiagnosticsLogger
             $" OperationId={context.Id} Operation={Sanitize(context.Kind)} OperationMs={Stopwatch.GetElapsedTime(context.Started).TotalMilliseconds:F0}" +
             $" OperationProcess={Sanitize(context.Process)} InputVersion={context.InputVersion}" +
             $" Stage={Sanitize(context.Stage)} ProviderRequested={context.ProviderRequested} ProviderAttempt={context.ProviderRequests}";
-        var prefix = $"{DateTimeOffset.Now:O} Event={Sanitize(eventName)} SessionId={_sessionId} BuildId={_buildId}{operation}";
+        var time = DateTimeOffset.Now;
+        var prefix = $"{time:O} Event={Sanitize(eventName)} SessionId={_sessionId} BuildId={_buildId} Utc={time.UtcDateTime:O}{operation}";
         await _gate.WaitAsync();
         try
         {

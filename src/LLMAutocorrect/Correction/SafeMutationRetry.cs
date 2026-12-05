@@ -1,7 +1,7 @@
 namespace LLMAutocorrect.Correction;
 
 internal sealed record MutationAttempt<T>(T Result, string? Diagnostic,
-    bool OriginalTextChanged = false) where T : struct;
+    bool OriginalTextChanged = false, bool CurrentnessLost = false) where T : struct;
 
 internal enum MutationStopReason
 {
@@ -57,6 +57,8 @@ internal static class SafeMutationRetry
                 return new(true, index + 1, lastResult, diagnostics, MutationStopReason.None);
             if (current.OriginalTextChanged)
                 return new(false, index + 1, lastResult, diagnostics, MutationStopReason.OriginalTextChanged);
+            if (current.CurrentnessLost)
+                return new(false, index + 1, lastResult, diagnostics, MutationStopReason.CurrentnessLost);
             if (safeToRetry is not null && !safeToRetry(current.Result, current.Diagnostic))
                 return new(false, index + 1, lastResult, diagnostics, MutationStopReason.AmbiguousMutation);
         }

@@ -21,6 +21,10 @@ if (args.Length == 2 && args[0] == "--validate-provider-benchmark")
 
 if (args.Contains("--sendinput-smoke", StringComparer.Ordinal))
     return RunSendInputSmoke();
+if (args.Contains("--protected-typing-smoke", StringComparer.Ordinal))
+    return ProtectedTypingSmoke.Run(args.Contains("--wait-for-start", StringComparer.Ordinal));
+if (args.Contains("--browser-protected-typing-smoke", StringComparer.Ordinal))
+    return ProtectedTypingSmoke.Run(false, true);
 if (args.Contains("--layout", StringComparer.Ordinal))
 {
     Console.WriteLine($"INPUT size={System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.Input>()} keyboardOffset={System.Runtime.InteropServices.Marshal.OffsetOf<NativeMethods.Input>(nameof(NativeMethods.Input.Keyboard))}");
@@ -39,6 +43,7 @@ var tests = new (string Name, Action Run)[]
 {
     ("minimal correction accepted", MinimalCorrectionAccepted),
     ("model no-op replacement rejected", ModelNoOpRejected),
+    ("no change is distinguished from an unsafe correction", NoChangeIsNotUnsafe),
     ("protected identifier change rejected", ProtectedIdentifierRejected),
     ("number change rejected", NumberChangeRejected),
     ("large rewrite rejected", LargeRewriteRejected),
@@ -53,8 +58,11 @@ var tests = new (string Name, Action Run)[]
     ("application icon includes transparent high DPI frames", ApplicationIconTests.IncludesHighDpiFrames),
     ("window icon is fully loaded and frozen", ApplicationIconTests.WindowIconIsLoadedAndFrozen),
     ("manual correction permits ordinary punctuation", ManualCorrectionPermitsOrdinaryPunctuation),
+    ("manual selections allow multiline text but reject unsafe controls", ManualSelectionsAllowLineBreaks),
+    ("oversize manual selections explain the limit instead of truncating", ManualSelectionLimitIsExplicit),
     ("replacement failures report the actual cause", ReplacementFailuresReportActualCause),
     ("manual correction popup avoids the pointer menu", ManualCorrectionPopupAvoidsPointerMenu),
+    ("correction popup stays on secondary and negative-coordinate monitors", ManualPopupSupportsSecondaryMonitors),
     ("terminal context identifies shells and command lines", TerminalContextIdentifiesShellsAndLines),
     ("terminal suggestions append safely", TerminalSuggestionsAppendSafely),
     ("terminal history ranks frequent matching commands", TerminalHistoryRanksFrequentMatches),
@@ -99,6 +107,9 @@ var tests = new (string Name, Action Run)[]
     ,("insertion retry defaults are bounded", InsertionRetryDefaultsAreBounded)
     ,("text mismatch diagnostics do not log sentence content", TextMismatchDiagnosticsAreMetadataOnly)
     ,("diagnostic request scopes survive awaits and remain isolated", DiagnosticScopesStayIsolated)
+    ,("diagnostic log carries matching local and UTC timestamps", DiagnosticTimestampMatchesUtc)
+    ,("input timing distinguishes keyboard idle from Windows resume", InputTimingDistinguishesIdleAndResume)
+    ,("right-click timing distinguishes hook input from processed input", InputTimingSeparatesHookAndWorker)
     ,("diagnostics redact secrets and omit raw model or exception text", DiagnosticsProtectSensitiveContent)
     ,("logging failure cannot turn an applied edit into a retry", DiagnosticsFailureIsNonDisruptive)
     ,("routine skip logs coalesce while errors remain visible", DiagnosticsCoalesceOnlyRoutineEvents)
@@ -107,6 +118,27 @@ var tests = new (string Name, Action Run)[]
     ,("stale physical key state is reconciled", StalePhysicalKeyStateIsReconciled)
     ,("simulated replacement is exact", SimulatedReplacementIsExact)
     ,("1000 mixed Enter and Backspace sequences stay stale-safe", MixedEnterBackspaceStress)
+    ,("continued typing retains the original correction", TypingProtectionTests.ContinuationSurvives)
+    ,("editing or leaving the original target invalidates its correction", TypingProtectionTests.OriginalEditsInvalidate)
+    ,("Backspace within newly added text retains the correction", TypingProtectionTests.BackspaceInContinuationSurvives)
+    ,("anchored replacement preserves exact neighbors and current caret", TypingProtectionTests.ExactDocumentAnchor)
+    ,("text mirror updates the original range without removing new typing", TypingProtectionTests.MirrorPreservesContinuation)
+    ,("held typing replays Enter Backspace and key transitions in order", TypingProtectionTests.ReplayOrderAndEnterBackspace)
+    ,("uncertain replay destination retains recoverable typing", TypingProtectionTests.UncertainDestinationRetainsInput)
+    ,("held typing recovery cannot block or leak into the next correction", TypingProtectionTests.PendingRecoveryDoesNotBlockNextEdit)
+    ,("an old recovery dialog cannot clear a newer fragment", TypingProtectionTests.RecoverySnapshotsProtectNewFragments)
+    ,("active edit and held keys are different insertion blockers", TypingProtectionTests.ActiveSessionAndHeldKeysHaveDifferentReasons)
+    ,("shortcut-only recovery does not lock out new corrections", TypingProtectionTests.ShortcutOnlyRecoveryDoesNotBlock)
+    ,("stale insertion attempt stops without being retried or marked ambiguous", StaleInsertionStopsWithoutRetry)
+    ,("pointer changes and delayed shortcuts never replay blindly", TypingProtectionTests.PointerAndShortcutAreNotReplayed)
+    ,("typing protection deadline stops mutation without losing held keys", TypingProtectionTests.DeadlineStopsEditsNotRecovery)
+    ,("partial keyboard replay never repeats an accepted prefix", TypingProtectionTests.PartialSendDoesNotDuplicate)
+    ,("keyboard sender failure retains held input and releases the gate", TypingProtectionTests.SenderFailureRetainsInput)
+    ,("new hook events cannot overtake held typing during replay", TypingProtectionTests.ReentrantCaptureCannotOvertake)
+    ,("1000 continuation Enter and Backspace simulations preserve new text", TypingProtectionTests.ContinuedTypingStress)
+    ,("continued typing respects word and punctuation boundaries", TypingProtectionTests.WordAndPunctuationBoundaries)
+    ,("cleanup failure cannot leave the keyboard gate active", TypingProtectionTests.CleanupFailureReleasesGate)
+    ,("partial keyboard replay releases accepted modifier downs", TypingProtectionTests.PartialReplayReleasesShift)
 };
 
 var failures = 0;
@@ -132,6 +164,32 @@ static void ModelNoOpRejected()
     const string text = "already correct";
     var request = new CorrectionRequest("", text, [], detector.Detect(text, []), CorrectionMode.Conservative);
     Equal("no-change", validator.Validate(request, new(true, text, "spelling"), .4).Reason);
+}
+
+static void NoChangeIsNotUnsafe()
+{
+    var (validator, detector) = CorrectionTools();
+    const string text = "already correct";
+    var request = new CorrectionRequest("", text, [], detector.Detect(text, []), CorrectionMode.Conservative);
+    foreach (var result in new[]
+    {
+        CorrectionResult.NoChange,
+        new CorrectionResult(true, text, "spelling"),
+        new CorrectionResult(true, text + "  ", "spelling"),
+        new CorrectionResult(false, "", "none", true, "Intended spelling is unclear.")
+    })
+    {
+        var validation = validator.Validate(request, result, .4);
+        Assert(validation.IsNoChange);
+        Assert(!validation.IsValid);
+    }
+    Equal("No spelling correction was suggested.", ManualCorrectionService.ValidationMessage("no-change"));
+    foreach (var reason in new[] { "edit-ratio", "length", "protected-token", "number-changed", "empty" })
+    {
+        Assert(!new CorrectionValidation(false, 1, reason).IsNoChange);
+        Assert(ManualCorrectionService.ValidationMessage(reason).StartsWith("Not corrected", StringComparison.Ordinal));
+    }
+    Assert(!validator.Validate(request, new(true, "Already correct.", "grammar"), .4).IsNoChange);
 }
 
 static void ProtectedIdentifierRejected()
@@ -228,6 +286,41 @@ static void ManualCorrectionPermitsOrdinaryPunctuation()
         ManualCorrectionService.ValidationMessage("address-bar-style"));
 }
 
+static void ManualSelectionsAllowLineBreaks()
+{
+    foreach (var text in new[] { "First misspeling.\nSecond sentance.",
+                 "First misspeling.\r\n\r\nSecond sentance.", "Name\tDetails" })
+        Equal("valid", ManualSelectionPolicy.Validate(text));
+    foreach (var control in new[] { '\0', '\b', '\x1B', '\x7F', '\x0B', '\x0C' })
+        Equal("unsupported-control", ManualSelectionPolicy.Validate("Text" + control + "more"));
+    Equal("empty", ManualSelectionPolicy.Validate("\r\n\t "));
+}
+
+static void ManualPopupSupportsSecondaryMonitors()
+{
+    foreach (var area in new[] { new System.Windows.Rect(-1920, 0, 1920, 1080),
+                 new System.Windows.Rect(1920, -500, 2560, 1440) })
+    {
+        foreach (var pointer in new[] { new System.Windows.Point(area.Left + 10, area.Top + 10),
+                     new System.Windows.Point(area.Right - 10, area.Bottom - 10) })
+        {
+            var popup = new System.Windows.Size(300, 80);
+            var point = ManualCorrectionOverlay.CalculatePosition(pointer, area, popup, 16);
+            Assert(area.Contains(new System.Windows.Rect(point, popup)));
+            Assert(!new System.Windows.Rect(point, popup).Contains(pointer));
+        }
+    }
+}
+
+static void ManualSelectionLimitIsExplicit()
+{
+    Equal("valid", ManualSelectionPolicy.Validate(new string('a', ManualSelectionPolicy.MaximumCharacters)));
+    Equal("length", ManualSelectionPolicy.Validate(new string('a', ManualSelectionPolicy.MaximumCharacters + 1)));
+    Assert(ManualSelectionPolicy.CaptureMessage("length")!.Contains("300", StringComparison.Ordinal));
+    Assert(ManualSelectionPolicy.CaptureMessage("unsupported-control")!.Contains("Nothing was changed", StringComparison.Ordinal));
+    Assert(ManualSelectionPolicy.CaptureMessage("text-pattern-unavailable") is null);
+}
+
 static void ReplacementFailuresReportActualCause()
 {
     var changed = ManualCorrectionService.ReplacementFailureMessage(TextReplacementResult.TextChanged);
@@ -235,10 +328,41 @@ static void ReplacementFailuresReportActualCause()
     var selection = ManualCorrectionService.ReplacementFailureMessage(TextReplacementResult.SelectionUnavailable,
         "stage=selection timeout attempts=3 focusMatch=True");
     Assert(changed.Contains("original location", StringComparison.OrdinalIgnoreCase));
-    Assert(paste.Contains("cursor", StringComparison.OrdinalIgnoreCase));
-    Assert(selection.Contains("three attempts", StringComparison.OrdinalIgnoreCase));
+    Assert(paste.Contains("confirm the paste", StringComparison.OrdinalIgnoreCase));
+    Assert(!paste.Contains("restored", StringComparison.OrdinalIgnoreCase));
+    Assert(selection.Contains("exact text selection", StringComparison.OrdinalIgnoreCase));
     Assert(!selection.Contains("did not allow", StringComparison.OrdinalIgnoreCase));
     Assert(!string.Equals(changed, paste, StringComparison.Ordinal));
+    foreach (var (result, reason) in new[]
+             {
+                 (TextReplacementResult.ClipboardUnavailable, "clipboard"),
+                 (TextReplacementResult.InputBusy, "still finishing"),
+                 (TextReplacementResult.KeysHeld, "key was still held"),
+                 (TextReplacementResult.RangeUnavailable, "locate the original text")
+             })
+    {
+        var message = ManualCorrectionService.ReplacementFailureMessage(result);
+        Assert(message.Contains(reason, StringComparison.OrdinalIgnoreCase));
+        Assert(!message.Contains("confirm the text selection", StringComparison.OrdinalIgnoreCase));
+    }
+}
+
+static void StaleInsertionStopsWithoutRetry()
+{
+    var attempts = 0;
+    var outcome = SafeMutationRetry.RunAsync(3, 100, () => true, () =>
+    {
+        attempts++;
+        return new MutationAttempt<TextReplacementResult>(TextReplacementResult.Stale,
+            "stage=protected-caret-changed mutationAttempted=False", CurrentnessLost: true);
+    }, result => result == TextReplacementResult.Applied,
+        (_, detail) => SendInputService.CanSafelyRetry("original", detail), CancellationToken.None)
+        .GetAwaiter().GetResult();
+    Equal(1, attempts);
+    Equal(MutationStopReason.CurrentnessLost, outcome.StopReason);
+    Assert(!outcome.ShouldInvalidateTrackedText);
+    Assert(!SendInputService.CanSafelyRetry("original",
+        "stage=protected-paste-unconfirmed mutationAttempted=True previous=mutationAttempted=False"));
 }
 
 static void ManualCorrectionPopupAvoidsPointerMenu()
@@ -1111,6 +1235,61 @@ static void DiagnosticsProtectSensitiveContent()
     finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
 }
 
+static void DiagnosticTimestampMatchesUtc()
+{
+    var directory = Path.Combine(Path.GetTempPath(), $"spellchecker-diagnostic-time-{Guid.NewGuid():N}");
+    try
+    {
+        var logger = new DiagnosticsLogger(directory);
+        logger.WriteAsync("TestTimestamp").GetAwaiter().GetResult();
+        var fields = File.ReadAllLines(logger.LogPath).Single().Split(' ');
+        var local = DateTimeOffset.Parse(fields[0], System.Globalization.CultureInfo.InvariantCulture);
+        var utc = fields.Single(field => field.StartsWith("Utc=", StringComparison.Ordinal))[4..];
+        Equal(local.UtcDateTime.ToString("O"), utc);
+        Assert(utc.EndsWith("Z", StringComparison.Ordinal));
+    }
+    finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+}
+
+static void InputTimingDistinguishesIdleAndResume()
+{
+    long tick = 0;
+    var tracker = new InputActivityTracker(() => tick);
+    tracker.SawKeyboardHook();
+    Equal("first-input", tracker.ProcessedKeyboardInput(out var first));
+    Equal(new InputActivityTiming(0, null, null), first);
+    tick = InputActivityTracker.IdleThresholdMs;
+    tracker.SawKeyboardHook();
+    Equal("after-keyboard-idle", tracker.ProcessedKeyboardInput(out var idle));
+    Equal(new InputActivityTiming(0, InputActivityTracker.IdleThresholdMs, null), idle);
+    tick += 100;
+    tracker.SawWindowsResume();
+    tick += 100;
+    tracker.SawKeyboardHook();
+    Equal("after-windows-resume", tracker.ProcessedKeyboardInput(out var resumed));
+    Equal(new InputActivityTiming(0, 200, 100), resumed);
+    Equal<string?>(null, tracker.ProcessedKeyboardInput(out _)); // one marker per resume
+}
+
+static void InputTimingSeparatesHookAndWorker()
+{
+    long tick = 0;
+    var tracker = new InputActivityTracker(() => tick);
+    Equal(new InputActivityTiming(null, null, null), tracker.Snapshot());
+    tracker.SawKeyboardHook();
+    tick = 10;
+    tracker.ProcessedKeyboardInput(out _);
+    tick = 69_000;
+    tracker.SawKeyboardHook(); // A hook event can be consumed before buffer processing.
+    tick = 70_000;
+    var fields = new Dictionary<string, object?>();
+    tracker.Snapshot().AddTo(fields);
+    Equal(1_000L, (long)fields["KeyboardHookAgeMs"]!);
+    Equal(69_990L, (long)fields["InputWorkerAgeMs"]!);
+    Assert(fields["WindowsResumeAgeMs"] is null);
+    Equal(3, fields.Count);
+}
+
 static void DiagnosticsFailureIsNonDisruptive()
 {
     var directory = Path.Combine(Path.GetTempPath(), $"spellchecker-diagnostic-failure-{Guid.NewGuid():N}");
@@ -1180,7 +1359,7 @@ static void StalePhysicalKeyStateIsReconciled()
     physicallyDown.Add(NativeMethods.VkControl);
     state.KeyDown(NativeMethods.VkControl);
     Assert(!state.WaitUntilReleased(TimeSpan.Zero));
-    Assert(state.LastWaitDiagnostic.Contains("pressedKeyCount=1", StringComparison.Ordinal));
+    Equal("pressedKeyCount=1", state.LastWaitDiagnostic);
     physicallyDown.Clear();
     Assert(state.WaitUntilReleased(TimeSpan.Zero));
 }

@@ -12,6 +12,7 @@ public partial class StatusOverlay : Window
     private const int WsExToolwindow = 0x00000080;
     private const int WsExTransparent = 0x00000020;
     private readonly DispatcherTimer _timer = new();
+    private IntPtr _handle;
 
     public StatusOverlay()
     {
@@ -20,6 +21,7 @@ public partial class StatusOverlay : Window
         SourceInitialized += (_, _) =>
         {
             var handle = new WindowInteropHelper(this).Handle;
+            _handle = handle;
             var style = GetWindowLongPtr(handle, GwlExstyle).ToInt64();
             SetWindowLongPtr(handle, GwlExstyle, new IntPtr(style | WsExNoactivate | WsExToolwindow | WsExTransparent));
         };
@@ -30,9 +32,8 @@ public partial class StatusOverlay : Window
         Dispatcher.BeginInvoke(() =>
         {
             MessageText.Text = message;
-            Left = Math.Max(SystemParameters.WorkArea.Left, Math.Min(position.X, SystemParameters.WorkArea.Right - 440));
-            Top = Math.Max(SystemParameters.WorkArea.Top, Math.Min(position.Y, SystemParameters.WorkArea.Bottom - 90));
             if (!IsVisible) Show();
+            OverlayScreenPosition.Position(_handle, position, new System.Windows.Size(440, 90));
             _timer.Stop();
             _timer.Interval = duration ?? TimeSpan.FromSeconds(2.5);
             _timer.Start();

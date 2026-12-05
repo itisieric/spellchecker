@@ -34,6 +34,8 @@ public sealed class CorrectionCoordinator : IDisposable
     private CancellationTokenSource? _pending;
     private DateTimeOffset _lastRequest = DateTimeOffset.MinValue;
     private int _busy;
+    private TrackedCorrection? _tracking;
+    private bool _needsFollowup;
 
     public event Action<TypingSnapshot>? Completed;
     public bool IsBusy => Volatile.Read(ref _busy) != 0;
@@ -55,6 +57,13 @@ public sealed class CorrectionCoordinator : IDisposable
         CancellationTokenSource cts;
         lock (_gate)
         {
+            if (_tracking is not null && _tracking.Observe(snapshot))
+            {
+                _needsFollowup = true;
+                return;
+            }
+            _tracking = null;
+            _needsFollowup = false;
             _pending?.Cancel();
             _pending?.Dispose();
             _pending = cts = new CancellationTokenSource();
@@ -64,7 +73,7 @@ public sealed class CorrectionCoordinator : IDisposable
 
     public void Cancel()
     {
-        lock (_gate) _pending?.Cancel();
+        lock (_gate) { _tracking = null; _needsFollowup = false; _pending?.Cancel(); }
     }
 
     private async Task RunScheduledAsync(TypingSnapshot snapshot, bool immediate, CancellationToken cancellationToken)
@@ -122,7 +131,19 @@ public sealed class CorrectionCoordinator : IDisposable
                 }
             }
         }
-        finally { if (processed && !cancellationToken.IsCancellationRequested) Completed?.Invoke(_buffer.GetSnapshot()); }
+        finally
+        {
+            var followup = false;
+            lock (_gate)
+                if (_tracking?.Original.BufferVersion == snapshot.BufferVersion)
+                {
+                    _tracking = null;
+                    followup = _needsFollowup;
+                    _needsFollowup = false;
+                }
+            if (followup && !cancellationToken.IsCancellationRequested) Schedule(_buffer.GetSnapshot());
+            else if (processed && !cancellationToken.IsCancellationRequested) Completed?.Invoke(_buffer.GetSnapshot());
+        }
     }
 
     private async Task ProcessAsync(TypingSnapshot snapshot, CancellationToken cancellationToken, bool isRetry)
@@ -140,8 +161,10 @@ public sealed class CorrectionCoordinator : IDisposable
         if (!snapshot.IsSynchronized) { await LogSkipAsync(snapshot, "unsynchronized"); return; }
         if (!_exclusions.IsAutocorrectAllowed(snapshot.Window.ProcessName)) { await LogSkipAsync(snapshot, "excluded"); return; }
         var extracted = ExtractTarget(snapshot.BufferText, settings.MaximumTargetCharacters, settings.MaximumContextCharacters);
-        if (extracted.Target.Length < settings.MinimumCharacters) return;
-        if (CountWords(extracted.Target) < settings.MinimumWords) return;
+        if (extracted.Target.Length < settings.MinimumCharacters)
+        { await LogSkipAsync(snapshot, "below-character-minimum", extracted.Target.Length); return; }
+        if (CountWords(extracted.Target) < settings.MinimumWords)
+        { await LogSkipAsync(snapshot, "below-word-minimum", extracted.Target.Length); return; }
         if (_clock.Current != snapshot.BufferVersion) { await LogSkipAsync(snapshot, "stale-version"); return; }
         if (!_foreground.Matches(snapshot.Window.WindowHandle, snapshot.Window.ProcessId)) { await LogSkipAsync(snapshot, "foreground-changed"); return; }
 
@@ -178,6 +201,15 @@ public sealed class CorrectionCoordinator : IDisposable
             }
         }
         var protectedTokens = _tokenDetector.Detect(extracted.Target, _dictionary.Terms);
+        var anchor = _input.CaptureAnchor(suffixToReplace);
+        if (anchor is not null)
+        {
+            lock (_gate)
+            {
+                if (!cancellationToken.IsCancellationRequested && _clock.Current == snapshot.BufferVersion)
+                    _tracking = new(snapshot);
+            }
+        }
         var addressBarStyle = settings.BrowserAddressBarSpellingOnly && focus.IsBrowserAddressBar(snapshot.Window.ProcessName);
         var request = new CorrectionRequest(extracted.Context, extracted.Target, _dictionary.Terms, protectedTokens,
             settings.Mode, settings.CustomCorrectionInstructions, addressBarStyle, _memory.GetSpellingHints(extracted.Target));
@@ -278,14 +310,14 @@ public sealed class CorrectionCoordinator : IDisposable
         if (!validation.IsValid)
         {
             AddFinalTimings(metadata, pipeline, snapshot);
-            await _logger.WriteAsync("CorrectionRejected", metadata);
+            await _logger.WriteAsync(validation.IsNoChange ? "CorrectionNoChange" : "CorrectionRejected", metadata);
             if (validation.Reason is "edit-ratio" or "length" or "repeated-character-run")
                 ShowStatus(snapshot.Window.WindowHandle, "Correction skipped because the suggested edit was not safe.");
             return;
         }
-        // The model can finish at the exact moment the user resumes typing. Require
-        // one final quiet window before touching the editor; any new key cancels this
-        // scheduled correction and the newer snapshot gets its own request.
+        // Keep a useful response while the exact original passage survives. The
+        // protected insertion revalidates its original document position and holds
+        // keystrokes only during selection/paste/caret restoration.
         var commitGuard = Stopwatch.StartNew();
         _logger.SetOperationStage("commit-guard");
         await Task.Delay(settings.CorrectionCommitDelayMs, cancellationToken);
@@ -321,6 +353,8 @@ public sealed class CorrectionCoordinator : IDisposable
         }
 
         var replacement = result.Replacement.TrimEnd() + extracted.Trailing;
+        var bufferUpdated = false;
+        var preservedCharacters = 0;
         _logger.SetOperationStage("mutation");
         var mutationTimer = Stopwatch.StartNew();
         var mutation = await SafeMutationRetry.RunAsync(
@@ -330,12 +364,36 @@ public sealed class CorrectionCoordinator : IDisposable
                 () => StillCurrent(requestSnapshot), _input.WaitForPhysicalKeysReleased),
             () =>
             {
-                var applied = _input.ReplacePreviousText(requestSnapshot.OriginalTargetText, replacement,
-                    () => StillCurrent(requestSnapshot));
-                return new MutationAttempt<bool>(applied, _input.LastFailureDiagnostic,
-                    !applied && SendInputService.ConfirmsOriginalTextChanged(_input.LastFailureDiagnostic));
+                var current = _buffer.GetSnapshot();
+                var continuation = string.Empty;
+                TrackedCorrection? tracking;
+                lock (_gate) tracking = _tracking;
+                if (tracking is not null && tracking.Original.BufferVersion == snapshot.BufferVersion &&
+                    !tracking.TryContinuation(current, out continuation))
+                    return new MutationAttempt<TextReplacementResult>(TextReplacementResult.TextChanged,
+                        "stage=tracked-original-changed mutationAttempted=False", OriginalTextChanged: true);
+                var commitVersion = current.BufferVersion;
+                var trackedReplacement = TrackedCorrection.PreserveContinuationBoundary(
+                    requestSnapshot.OriginalTargetText, replacement, continuation);
+                bool CanCommit() => _clock.Current == commitVersion && StillCurrent(requestSnapshot);
+                void UpdateBuffer()
+                {
+                    var next = _clock.Increment();
+                    bufferUpdated = _buffer.TryReplaceTracked(commitVersion, snapshot.BufferText,
+                        requestSnapshot.OriginalTargetText, trackedReplacement, next);
+                    if (!bufferUpdated) _buffer.Invalidate(_foreground.GetCurrent(), next);
+                    preservedCharacters = continuation.Length;
+                }
+                var applyResult = anchor is not null
+                    ? _input.ReplaceAnchoredTextDetailed(anchor, trackedReplacement, continuation,
+                        CanCommit, out var diagnostic, UpdateBuffer)
+                    : _input.ReplacePreviousTextDetailed(requestSnapshot.OriginalTargetText, replacement,
+                        CanCommit, out diagnostic, UpdateBuffer);
+                return new MutationAttempt<TextReplacementResult>(applyResult, diagnostic,
+                    OriginalTextChanged: applyResult == TextReplacementResult.TextChanged,
+                    CurrentnessLost: applyResult == TextReplacementResult.Stale);
             },
-            applied => applied,
+            applied => applied == TextReplacementResult.Applied,
             (_, diagnostic) => SendInputService.CanSafelyRetry(requestSnapshot.OriginalTargetText, diagnostic),
             cancellationToken);
         mutationTimer.Stop();
@@ -351,6 +409,7 @@ public sealed class CorrectionCoordinator : IDisposable
                 ? null : requestSnapshot.FocusedElementId == failureFocus.RuntimeId;
             var automaticallyRecovered = mutation.Diagnostics.Any(SendInputService.RecoverySucceeded);
             metadata["MutationStopReason"] = mutation.StopReason.ToString();
+            metadata["InsertionResult"] = mutation.LastResult?.ToString();
             metadata["CurrentInputVersion"] = _clock.Current;
             metadata["InputChanged"] = _clock.Current != requestSnapshot.BufferVersion;
             metadata["WindowMatches"] = _foreground.Matches(requestSnapshot.WindowHandle, requestSnapshot.ProcessId);
@@ -387,22 +446,26 @@ public sealed class CorrectionCoordinator : IDisposable
                         "The editor could not confirm whether the correction was inserted. Spellchecker stopped to avoid duplicating text.",
                     MutationStopReason.OriginalTextChanged =>
                         "The original text no longer matched the editor. No correction was inserted.",
-                    _ => "The correction could not be inserted after safe retries."
+                    _ => ManualCorrectionService.ReplacementFailureMessage(
+                        mutation.LastResult ?? TextReplacementResult.EditorUnavailable, mutation.Diagnostics.LastOrDefault())
                 },
                 !originalTextChanged);
             return;
         }
 
-        var nextVersion = _clock.Increment();
-        if (!_buffer.TryReplaceSuffix(requestSnapshot.BufferVersion, requestSnapshot.OriginalTargetText, replacement, nextVersion))
+        if (!bufferUpdated)
         {
             AddFinalTimings(metadata, pipeline, snapshot);
             await _logger.WriteAsync("CorrectionBufferResync", metadata);
             _buffer.Invalidate(_foreground.GetCurrent(), _clock.Current);
             return;
         }
-        _history.Add(new(requestSnapshot.OriginalTargetText, replacement, requestSnapshot.WindowHandle,
-            requestSnapshot.ProcessId, requestSnapshot.FocusedElementId, DateTimeOffset.UtcNow));
+        // The existing undo operation is suffix-based; don't register a mid-text
+        // correction as if it were still immediately behind the caret.
+        if (preservedCharacters == 0)
+            _history.Add(new(requestSnapshot.OriginalTargetText, replacement, requestSnapshot.WindowHandle,
+                requestSnapshot.ProcessId, requestSnapshot.FocusedElementId, DateTimeOffset.UtcNow));
+        metadata["PreservedFollowingCharacters"] = preservedCharacters;
         metadata["Result"] = "applied";
         AddFinalTimings(metadata, pipeline, snapshot);
         await _logger.WriteAsync("CorrectionCompleted", metadata);
@@ -426,8 +489,18 @@ public sealed class CorrectionCoordinator : IDisposable
 
     private bool StillCurrent(CorrectionSnapshot snapshot)
     {
-        if (_clock.Current != snapshot.BufferVersion || !_foreground.Matches(snapshot.WindowHandle, snapshot.ProcessId)) return false;
+        if (!_foreground.Matches(snapshot.WindowHandle, snapshot.ProcessId)) return false;
         var currentBuffer = _buffer.GetSnapshot();
+        TrackedCorrection? tracking;
+        lock (_gate) tracking = _tracking;
+        if (tracking is not null && tracking.Original.BufferVersion == snapshot.BufferVersion)
+        {
+            if (_clock.Current != currentBuffer.BufferVersion || !tracking.TryContinuation(currentBuffer, out _)) return false;
+            var currentFocus = _focusedControl.GetCurrent();
+            return !currentFocus.IsPassword && snapshot.FocusedElementId is not null &&
+                snapshot.FocusedElementId == currentFocus.RuntimeId;
+        }
+        if (_clock.Current != snapshot.BufferVersion) return false;
         if (!currentBuffer.IsSynchronized || currentBuffer.BufferVersion != snapshot.BufferVersion ||
             !currentBuffer.BufferText.EndsWith(snapshot.OriginalTargetText, StringComparison.Ordinal)) return false;
         var focus = _focusedControl.GetCurrent();
@@ -444,9 +517,19 @@ public sealed class CorrectionCoordinator : IDisposable
         var snapshot = _buffer.GetSnapshot();
         if (expectedInputVersion is not null && _clock.Current != expectedInputVersion.Value) return false;
         if (!snapshot.BufferText.EndsWith(entry.CorrectedText, StringComparison.Ordinal)) return false;
-        if (!_input.ReplacePreviousText(entry.CorrectedText, entry.OriginalText)) return false;
-        var next = _clock.Increment();
-        if (!_buffer.TryReplaceSuffix(snapshot.BufferVersion, entry.CorrectedText, entry.OriginalText, next)) return false;
+        var updated = false;
+        if (!_input.ReplacePreviousText(entry.CorrectedText, entry.OriginalText,
+            () => _clock.Current == snapshot.BufferVersion, () =>
+            {
+                var next = _clock.Increment();
+                updated = _buffer.TryReplaceSuffix(snapshot.BufferVersion, entry.CorrectedText, entry.OriginalText, next);
+                if (!updated) _buffer.Invalidate(_foreground.GetCurrent(), next);
+            })) return false;
+        if (!updated)
+        {
+            var next = _clock.Increment();
+            if (!_buffer.TryReplaceSuffix(snapshot.BufferVersion, entry.CorrectedText, entry.OriginalText, next)) return false;
+        }
         _history.RemoveLatest();
         await _logger.WriteAsync("CorrectionUndo", new Dictionary<string, object?> { ["Length"] = entry.OriginalText.Length });
         return true;
@@ -486,16 +569,16 @@ public sealed class CorrectionCoordinator : IDisposable
         ? "the intended spelling was unclear."
         : reason.Trim().TrimEnd('.') + ".";
 
-    private Task LogSkipAsync(TypingSnapshot snapshot, string reason)
+    private Task LogSkipAsync(TypingSnapshot snapshot, string reason, int? targetLength = null)
     {
         var metadata = new Dictionary<string, object?>
         {
             ["Process"] = snapshot.Window.ProcessName,
-            ["TargetLength"] = snapshot.BufferText.Length,
+            ["TargetLength"] = targetLength ?? snapshot.BufferText.Length,
             ["Reason"] = reason
         };
-        return reason == "unsynchronized"
-            ? _logger.WriteRateLimitedAsync("CorrectionSkipped", "correction-unsynchronized:" + snapshot.Window.ProcessName, metadata)
+        return reason is "unsynchronized" or "below-character-minimum" or "below-word-minimum"
+            ? _logger.WriteRateLimitedAsync("CorrectionSkipped", $"correction-{reason}:{snapshot.Window.ProcessName}", metadata)
             : _logger.WriteAsync("CorrectionSkipped", metadata);
     }
 

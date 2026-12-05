@@ -9,7 +9,7 @@ public sealed class PhysicalKeyState
     private readonly object _gate = new();
     private readonly Func<int, bool> _isPhysicallyDown;
     private readonly TimeSpan _reconciliationGrace;
-    private int[] _lastTimedOutKeys = [];
+    private int _lastTimedOutKeyCount;
 
     public PhysicalKeyState() : this(virtualKey =>
         (NativeMethods.GetAsyncKeyState(virtualKey) & 0x8000) != 0, ReconciliationGrace) { }
@@ -26,14 +26,12 @@ public sealed class PhysicalKeyState
     }
     public void KeyUp(int virtualKey) { lock (_gate) _pressed.Remove(virtualKey); }
     public bool AnyPressed { get { lock (_gate) return _pressed.Count > 0; } }
+    public bool IsPressed(params int[] keys) { lock (_gate) return keys.Any(_pressed.ContainsKey); }
     public string LastWaitDiagnostic
     {
         get
         {
-            lock (_gate)
-                return _lastTimedOutKeys.Length == 0
-                    ? "pressedKeyCount=0"
-                    : $"pressedKeyCount={_lastTimedOutKeys.Length} pressedVirtualKeys={string.Join(',', _lastTimedOutKeys)}";
+            lock (_gate) return $"pressedKeyCount={_lastTimedOutKeyCount}";
         }
     }
 
@@ -58,13 +56,13 @@ public sealed class PhysicalKeyState
                 foreach (var staleKey in staleKeys) _pressed.Remove(staleKey);
                 if (_pressed.Count == 0)
                 {
-                    _lastTimedOutKeys = [];
+                    _lastTimedOutKeyCount = 0;
                     return true;
                 }
 
                 if (Environment.TickCount64 - started >= timeout.TotalMilliseconds)
                 {
-                    _lastTimedOutKeys = _pressed.Keys.OrderBy(key => key).ToArray();
+                    _lastTimedOutKeyCount = _pressed.Count;
                     return false;
                 }
             }

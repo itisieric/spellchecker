@@ -6,8 +6,12 @@ namespace LLMAutocorrect.Windows;
 
 public sealed class FocusedControlService
 {
+    private AutomationElement? _lastObservedElement;
+    internal AutomationElement? LastObservedElement => Volatile.Read(ref _lastObservedElement);
+
     public FocusedControlIdentity GetCurrent()
     {
+        Volatile.Write(ref _lastObservedElement, null);
         try
         {
             var element = AutomationElement.FocusedElement;
@@ -16,6 +20,7 @@ public sealed class FocusedControlService
             var isPassword = element.Current.IsPassword;
             var editable = element.TryGetCurrentPattern(ValuePattern.Pattern, out _) ||
                            element.TryGetCurrentPattern(TextPattern.Pattern, out _);
+            if (!isPassword) Volatile.Write(ref _lastObservedElement, element);
             return new(id, isPassword, editable, element.Current.Name ?? string.Empty,
                 element.Current.AutomationId ?? string.Empty, element.Current.ClassName ?? string.Empty);
         }

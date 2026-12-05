@@ -322,16 +322,26 @@ public sealed class AutocompleteCoordinator : IDisposable
             return;
         }
         var contextBefore = _buffer.GetSnapshot().BufferText;
+        var bufferUpdated = false;
+        var nextVersion = 0L;
         var mutation = await SafeMutationRetry.RunAsync(
             _settings.Current.InsertionRetryAttempts,
             _settings.Current.InsertionRetryDelayMs,
             () => SafeMutationRetry.CanAttempt(() => CanInsert(state), _input.WaitForPhysicalKeysReleased),
             () =>
             {
-                var applied = _input.InsertText(inserted, () => CanInsert(state));
-                return new MutationAttempt<bool>(applied, _input.LastFailureDiagnostic);
+                var applied = _input.ReplacePreviousTextDetailed(string.Empty, inserted, () => CanInsert(state),
+                    out var diagnostic, () =>
+                {
+                    nextVersion = _clock.Increment();
+                    bufferUpdated = _buffer.TryAppend(state.BufferVersion, inserted, nextVersion);
+                    if (!bufferUpdated) _buffer.Invalidate(_foreground.GetCurrent(), nextVersion);
+                });
+                return new MutationAttempt<TextReplacementResult>(applied, diagnostic,
+                    OriginalTextChanged: applied == TextReplacementResult.TextChanged,
+                    CurrentnessLost: applied == TextReplacementResult.Stale);
             },
-            applied => applied,
+            applied => applied == TextReplacementResult.Applied,
             (_, diagnostic) => SendInputService.CanSafelyRetry(string.Empty, diagnostic),
             CancellationToken.None);
         if (!mutation.Succeeded)
@@ -341,8 +351,9 @@ public sealed class AutocompleteCoordinator : IDisposable
                 : "AutocompleteInsertionFailed", new Dictionary<string, object?>
             {
                 ["Attempts"] = mutation.Attempts,
+                ["InsertionResult"] = mutation.LastResult?.ToString(),
                 ["MutationStopReason"] = mutation.StopReason.ToString(),
-                ["MutationMayHaveOccurred"] = mutation.ShouldInvalidateTrackedText,
+                ["MutationMayHaveOccurred"] = mutation.StopReason == MutationStopReason.AmbiguousMutation,
                 ["Diagnostic"] = string.Join(" || ", mutation.Diagnostics)
             });
             // If verification could not prove whether an insertion happened, stop
@@ -356,8 +367,9 @@ public sealed class AutocompleteCoordinator : IDisposable
             Dismiss();
             return;
         }
-        var nextVersion = _clock.Increment();
-        if (!_buffer.TryAppend(state.BufferVersion, inserted, nextVersion)) { Dismiss(); return; }
+        if (!bufferUpdated) { Dismiss(); return; }
+        // Physical input replayed after insertion supersedes the old suggestion.
+        if (_clock.Current != nextVersion) remaining = string.Empty;
         if (remaining.Length == 0)
         {
             Dismiss();

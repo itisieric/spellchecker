@@ -1,4 +1,6 @@
 using System.Threading.Channels;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
 using LLMAutocorrect.Autocomplete;
 using LLMAutocorrect.Configuration;
 using LLMAutocorrect.Correction;
@@ -20,10 +22,12 @@ public sealed class InputRuntime : IAsyncDisposable
     private readonly ManualCorrectionService _manualCorrection;
     private readonly SettingsManager _settings;
     private readonly DiagnosticsLogger _logger;
+    private readonly InputActivityTracker _activity = new();
     private readonly Channel<InputMessage> _channel = Channel.CreateUnbounded<InputMessage>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
     private readonly CancellationTokenSource _shutdown = new();
     private Task? _worker;
+    private bool _powerEventsSubscribed;
 
     public InputRuntime(GlobalKeyboardHook keyboard, GlobalMouseHook mouse, ForegroundWindowService foreground,
         FocusedControlService focused, TypingBuffer buffer, InputVersionClock clock,
@@ -38,16 +42,38 @@ public sealed class InputRuntime : IAsyncDisposable
     public void Start()
     {
         _keyboard.InputReceived = OnKeyboardInput;
+        _keyboard.InputReplayed = input => _channel.Writer.TryWrite(new KeyboardMessage(input, Replayed: true));
         _mouse.Clicked = () => _channel.Writer.TryWrite(new MouseMessage(_clock.Current));
         _mouse.LeftClicked = _manualCorrection.ActivateOfferAt;
         _mouse.RightClicked = point => _channel.Writer.TryWrite(new RightClickMessage(point));
         _worker = Task.Run(ProcessAsync);
         _keyboard.Start();
         _mouse.Start();
+        try
+        {
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            _powerEventsSubscribed = true;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ExternalException or NotSupportedException)
+        {
+            _ = TryLogAsync("PowerEventsUnavailable",
+                new Dictionary<string, object?> { ["Type"] = ex.GetType().Name, ["HResult"] = ex.HResult });
+        }
+    }
+
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs change)
+    {
+        if (change.Mode is not (PowerModes.Suspend or PowerModes.Resume)) return;
+        if (change.Mode == PowerModes.Resume) _activity.SawWindowsResume();
+        // For correlation only. Do not reset the editor or wake a model here.
+        var fields = new Dictionary<string, object?> { ["Mode"] = change.Mode.ToString() };
+        _activity.Snapshot().AddTo(fields);
+        _ = TryLogAsync("WindowsPowerTransition", fields);
     }
 
     private bool OnKeyboardInput(KeyboardInputEvent input)
     {
+        _activity.SawKeyboardHook(); // Timestamp only; no logging or editor work in the hook.
         if (_autocomplete.InterceptOrDismiss(input)) return true;
         if (input.Control && input.Alt && input.VirtualKey == NativeMethods.VkC)
         {
@@ -90,9 +116,9 @@ public sealed class InputRuntime : IAsyncDisposable
     {
         switch (message)
         {
-            case KeyboardMessage keyboard: ProcessKeyboard(keyboard.Input); break;
+            case KeyboardMessage keyboard: ProcessKeyboard(keyboard.Input, keyboard.Replayed); break;
             case MouseMessage mouse: ProcessInvalidation(mouse.Version); break;
-            case RightClickMessage rightClick: _manualCorrection.OfferAt(rightClick.Point); break;
+            case RightClickMessage rightClick: _manualCorrection.OfferAt(rightClick.Point, _activity.Snapshot()); break;
             case ManualCorrectionMessage: _manualCorrection.OfferCurrent(); break;
             case UndoMessage undo: await _correction.UndoLatestAsync(undo.ExpectedVersion); break;
             case ToggleMessage:
@@ -139,10 +165,11 @@ public sealed class InputRuntime : IAsyncDisposable
         }
     }
 
-    private void ProcessKeyboard(KeyboardInputEvent input)
+    private void ProcessKeyboard(KeyboardInputEvent input, bool replayed)
     {
         var window = _foreground.GetCurrent();
         var control = _focused.GetCurrent();
+        _manualCorrection.RememberFocusedEditor(window, control);
         if (control.IsPassword)
         {
             _buffer.Invalidate(window, input.InputVersion);
@@ -153,11 +180,22 @@ public sealed class InputRuntime : IAsyncDisposable
         var change = _buffer.Handle(input, window);
         _correction.Schedule(change.Snapshot, change.ShouldTriggerImmediately);
         _autocomplete.Schedule(change.Snapshot);
+        if (!replayed && _activity.ProcessedKeyboardInput(out var timing) is { } reason)
+        {
+            var fields = new Dictionary<string, object?>
+            {
+                ["Process"] = window.ProcessName, ["Reason"] = reason,
+                ["InputVersion"] = input.InputVersion, ["Synchronized"] = change.Snapshot.IsSynchronized
+            };
+            timing.AddTo(fields);
+            _ = TryLogAsync("KeyboardInputResumed", fields);
+        }
     }
 
     private void ProcessInvalidation(long version)
     {
         var window = _foreground.GetCurrent();
+        _manualCorrection.RememberFocusedEditor(window, _focused.GetCurrent());
         _buffer.Invalidate(window, version);
         _correction.Cancel();
         _autocomplete.Dismiss();
@@ -165,6 +203,7 @@ public sealed class InputRuntime : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (_powerEventsSubscribed) SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _keyboard.Dispose(); _mouse.Dispose();
         _shutdown.Cancel(); _channel.Writer.TryComplete();
         _correction.Dispose(); _autocomplete.Dispose();
@@ -176,7 +215,7 @@ public sealed class InputRuntime : IAsyncDisposable
     }
 
     private abstract record InputMessage;
-    private sealed record KeyboardMessage(KeyboardInputEvent Input) : InputMessage;
+    private sealed record KeyboardMessage(KeyboardInputEvent Input, bool Replayed = false) : InputMessage;
     private sealed record MouseMessage(long Version) : InputMessage;
     private sealed record RightClickMessage(System.Windows.Point Point) : InputMessage;
     private sealed record ManualCorrectionMessage : InputMessage;

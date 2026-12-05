@@ -13,14 +13,23 @@ public sealed class GlobalKeyboardHook : IDisposable
     private readonly NativeMethods.HookProc _callback;
     private readonly InputVersionClock _clock;
     private readonly PhysicalKeyState _physicalKeys;
+    private readonly TypingProtection? _typingProtection;
     private readonly HashSet<int> _suppressedKeys = new();
     private IntPtr _hook;
     public Func<KeyboardInputEvent, bool>? InputReceived { get; set; }
+    public Action<KeyboardInputEvent>? InputReplayed { get; set; }
 
-    public GlobalKeyboardHook(InputVersionClock clock, PhysicalKeyState physicalKeys)
+    public GlobalKeyboardHook(InputVersionClock clock, PhysicalKeyState physicalKeys, TypingProtection? typingProtection = null)
     {
         _clock = clock;
         _physicalKeys = physicalKeys;
+        _typingProtection = typingProtection;
+        if (typingProtection is not null) typingProtection.Replayed = keys =>
+        {
+            foreach (var key in keys.Where(key => !key.IsUp && !IsModifierKey(key.VirtualKey)))
+                InputReplayed?.Invoke(new(_clock.Increment(), key.VirtualKey, key.Character,
+                    key.Control, key.Alt, key.Shift, DateTimeOffset.UtcNow));
+        };
         _callback = HookCallback;
     }
 
@@ -39,6 +48,28 @@ public sealed class GlobalKeyboardHook : IDisposable
         {
             var data = Marshal.PtrToStructure<NativeMethods.KbdLlHookStruct>(lParam);
             var injected = (data.Flags & NativeMethods.LlkhfInjected) != 0 || data.ExtraInfo == NativeMethods.InjectionMarker;
+            var up = wParam == NativeMethods.WmKeyUp || wParam == NativeMethods.WmSysKeyUp;
+            var down = wParam == NativeMethods.WmKeyDown || wParam == NativeMethods.WmSysKeyDown;
+            if (!injected && up && _suppressedKeys.Remove((int)data.VkCode))
+            { _physicalKeys.KeyUp((int)data.VkCode); return new IntPtr(1); }
+            if (data.ExtraInfo != NativeMethods.InjectionMarker && (up || down))
+            {
+                if (!injected)
+                {
+                    if (up) _physicalKeys.KeyUp((int)data.VkCode);
+                    else _physicalKeys.KeyDown((int)data.VkCode);
+                }
+                if (_typingProtection?.IsActive == true)
+                {
+                    var controlHeld = _physicalKeys.IsPressed(NativeMethods.VkLeftControl, NativeMethods.VkRightControl, NativeMethods.VkControl);
+                    var altHeld = _physicalKeys.IsPressed(NativeMethods.VkLeftMenu, NativeMethods.VkRightMenu, NativeMethods.VkMenu);
+                    var shiftHeld = _physicalKeys.IsPressed(NativeMethods.VkLeftShift, NativeMethods.VkRightShift, NativeMethods.VkShift);
+                    var heldCharacter = up || controlHeld || altHeld ? null : data.VkCode == 0xE7
+                        ? (char?)data.ScanCode : Translate(data.VkCode, data.ScanCode, shiftHeld);
+                    if (_typingProtection.Capture(new((int)data.VkCode, data.ScanCode, data.Flags, up,
+                        heldCharacter, controlHeld, altHeld, shiftHeld))) return new IntPtr(1);
+                }
+            }
             if (!injected && (wParam == NativeMethods.WmKeyUp || wParam == NativeMethods.WmSysKeyUp))
             {
                 _physicalKeys.KeyUp((int)data.VkCode);
@@ -77,12 +108,13 @@ public sealed class GlobalKeyboardHook : IDisposable
             NativeMethods.VkLeftControl or NativeMethods.VkRightControl or
             NativeMethods.VkLeftMenu or NativeMethods.VkRightMenu;
 
-    private static char? Translate(uint key, uint scanCode)
+    private static char? Translate(uint key, uint scanCode, bool? shift = null)
     {
         var state = new byte[256];
         if (!NativeMethods.GetKeyboardState(state)) return null;
+        if (shift is { } shifted) state[NativeMethods.VkShift] = shifted ? (byte)0x80 : (byte)0;
         var buffer = new StringBuilder(8);
-        var count = NativeMethods.ToUnicodeEx(key, scanCode, state, buffer, buffer.Capacity, 0, NativeMethods.GetKeyboardLayout(0));
+        var count = NativeMethods.ToUnicodeEx(key, scanCode, state, buffer, buffer.Capacity, 4, NativeMethods.GetKeyboardLayout(0));
         return count == 1 ? buffer[0] : null;
     }
 

@@ -17,7 +17,7 @@ public sealed class TrayIconManager : IDisposable
 
     public TrayIconManager(SettingsManager settings, Func<SettingsWindow> settingsWindow, Action undo,
         Action manualCorrection, Func<Task<LocalModelResourceReleaseResult>> releaseLocalResources,
-        Func<bool> canReleaseLocalResources, Action exit)
+        Func<bool> canReleaseLocalResources, Action exit, Action? recoverHeldTyping = null)
     {
         _settings = settings; _settingsWindow = settingsWindow; _undo = undo;
         _releaseLocalResources = releaseLocalResources;
@@ -87,6 +87,8 @@ public sealed class TrayIconManager : IDisposable
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Correct selected text / word (Ctrl+Alt+C)", null, (_, _) => manualCorrection());
         menu.Items.Add("Undo last correction", null, (_, _) => _undo());
+        if (recoverHeldTyping is not null)
+            menu.Items.Add("Recover held typing…", null, (_, _) => recoverHeldTyping());
         menu.Items.Add("Settings", null, (_, _) => ShowSettings());
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => exit());

@@ -2,7 +2,12 @@ using LLMAutocorrect.Security;
 
 namespace LLMAutocorrect.Correction;
 
-public sealed record CorrectionValidation(bool IsValid, double EditRatio, string Reason);
+public sealed record CorrectionValidation(bool IsValid, double EditRatio, string Reason)
+{
+    // No change is an expected outcome, not a rejected or unsafe suggestion.
+    // It must still be invalid for mutation so unchanged text is never pasted.
+    public bool IsNoChange => !IsValid && Reason == "no-change";
+}
 
 public sealed class CorrectionValidator
 {

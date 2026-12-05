@@ -50,17 +50,28 @@ public partial class App : System.Windows.Application
 
             var clock = new InputVersionClock();
             var physicalKeys = new PhysicalKeyState();
-            var keyboard = new GlobalKeyboardHook(clock, physicalKeys);
+            var typingProtection = new TypingProtection
+            {
+                OnHookThread = action => Dispatcher.Invoke(action)
+            };
+            var keyboard = new GlobalKeyboardHook(clock, physicalKeys, typingProtection);
             var mouse = new GlobalMouseHook(clock);
             var buffer = new TypingBuffer();
             var foreground = new ForegroundWindowService();
             var focused = new FocusedControlService();
-            var sendInput = new SendInputService(physicalKeys);
+            var sendInput = new SendInputService(physicalKeys, typingProtection, clock);
             var exclusions = new ApplicationExclusionManager(settings);
             var protectedTokens = new ProtectedTokenDetector();
             var correctionValidator = new CorrectionValidator(protectedTokens);
             var history = new CorrectionHistory();
             var statusOverlay = new StatusOverlay();
+            typingProtection.RecoveryAvailable += reason =>
+            {
+                _ = logger.WriteAsync("HeldTypingRecoveryAvailable", new Dictionary<string, object?>
+                    { ["Reason"] = reason.ToString() });
+                statusOverlay.ShowMessage("Some typing was held to protect your text. Use the tray menu: Recover held typing.",
+                    new CaretPositionService().GetCaretScreenPosition(NativeMethods.GetForegroundWindow()), TimeSpan.FromSeconds(8));
+            };
             var caret = new CaretPositionService();
             var secretStore = new WindowsProviderSecretStore();
             _providerClient = new ProviderClient(settings, secretStore);
@@ -85,6 +96,8 @@ public partial class App : System.Windows.Application
             _runtime = new InputRuntime(keyboard, mouse, foreground, focused, buffer, clock,
                 correction, autocomplete, manualCorrection, settings, logger);
             _runtime.Start();
+            var mouseClicked = mouse.Clicked;
+            mouse.Clicked = () => { typingProtection.PointerChanged(); mouseClicked?.Invoke(); };
 
             var startup = new StartupManager();
             _settingsWindow = new SettingsWindow(settings, dictionary, memory, spellingHistory,
@@ -103,9 +116,12 @@ public partial class App : System.Windows.Application
                     return result;
                 },
                 _providerClient.CanReleaseLocalOllamaResources,
-                () => Dispatcher.BeginInvoke(new Action(Shutdown)));
+                () => Dispatcher.BeginInvoke(new Action(Shutdown)),
+                () => HeldTypingRecovery.Show(typingProtection));
             await logger.WriteAsync("ApplicationStarted", new Dictionary<string, object?>
             {
+                ["TypingProtection"] = true,
+                ["InputTimingDiagnostics"] = true,
                 ["Provider"] = settings.Current.Provider.ToString(),
                 ["Model"] = settings.Current.ActiveProvider.Model,
                 ["EndpointIsLocal"] = ProviderEndpointPolicy.TryValidate(settings.Current.ActiveProvider.Endpoint,

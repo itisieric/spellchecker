@@ -35,15 +35,13 @@ public partial class ManualCorrectionOverlay : Window
         Dispatcher.BeginInvoke(() =>
         {
             _action = action;
-            PreviewText.Text = preview.Length > 50 ? preview[..50] + "..." : preview;
-            var location = CalculatePosition(position, SystemParameters.WorkArea,
-                new System.Windows.Size(EstimatedWidth, EstimatedHeight), PointerGap);
-            Left = location.X;
-            Top = location.Y;
+            var singleLinePreview = preview.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ');
+            PreviewText.Text = singleLinePreview.Length > 50 ? singleLinePreview[..50] + "..." : singleLinePreview;
             if (!IsVisible) Show();
+            OverlayScreenPosition.Position(_handle, position, new System.Windows.Size(EstimatedWidth, EstimatedHeight), PointerGap);
             Volatile.Write(ref _offered, 1);
             _timer.Stop();
-            _timer.Interval = TimeSpan.FromSeconds(5);
+            _timer.Interval = TimeSpan.FromSeconds(10);
             _timer.Start();
         });
     }

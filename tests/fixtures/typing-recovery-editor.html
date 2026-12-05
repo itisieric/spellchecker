@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Spellchecker isolated browser typing test</title>
+<style>
+  body { margin: 40px auto; max-width: 760px; font: 18px system-ui; }
+  #editor { min-height: 160px; padding: 16px; border: 1px solid gray; white-space: pre-wrap; }
+</style>
+<h1>Isolated browser typing test</h1>
+<p>Local test data only. No network requests or form submission.</p>
+<div id="editor" contenteditable="true" role="textbox" aria-label="Isolated spelling test editor"
+     aria-multiline="true" spellcheck="false">Earlier recieved. I recieved email</div>
+<script>
+  const editor = document.getElementById("editor");
+  editor.focus();
+  getSelection().selectAllChildren(editor);
+  getSelection().collapseToEnd();
+</script>
+</html>

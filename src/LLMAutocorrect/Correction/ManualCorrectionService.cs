@@ -33,6 +33,8 @@ public sealed partial class ManualCorrectionService
     private readonly DiagnosticsLogger _logger;
     private readonly InputVersionClock _clock;
     private readonly SemaphoreSlim _correctionGate = new(1, 1);
+    private readonly object _editorGate = new();
+    private (AutomationElement Element, WindowIdentity Window, string Id)? _lastEditor;
 
     public ManualCorrectionService(ICorrectionProvider provider, SettingsManager settings, TechnicalDictionary dictionary,
         ProtectedTokenDetector tokens, CorrectionValidator validator, ApplicationExclusionManager exclusions,
@@ -46,14 +48,32 @@ public sealed partial class ManualCorrectionService
         _clock = clock;
     }
 
-    public void OfferAt(System.Windows.Point point)
+    public void OfferAt(System.Windows.Point point) => OfferAt(point, default);
+
+    internal void OfferAt(System.Windows.Point point, InputActivityTiming timing)
     {
+        _offer.Dismiss();
         var settings = _settings.Current;
         if (!settings.Enabled || !ProviderEndpointPolicy.IsAllowedByPrivateMode(settings) ||
             !settings.ManualRightClickCorrectionEnabled) return;
         var window = _foreground.GetCurrent();
         if (!_exclusions.IsAutocorrectAllowed(window.ProcessName)) return;
-        if (!TryCapture(window, point, out var target)) return;
+        if (!TryCapture(window, point, out var target, out var diagnostic))
+        {
+            var fields = new Dictionary<string, object?> { ["Process"] = window.ProcessName, ["Diagnostic"] = diagnostic };
+            timing.AddTo(fields);
+            _ = _logger.WriteRateLimitedAsync("ManualCorrectionOfferSkipped", "manual-offer:" + window.ProcessName, fields);
+            var message = ManualSelectionPolicy.CaptureMessage(diagnostic);
+            if (message is not null) _status.ShowMessage(message, point, TimeSpan.FromSeconds(5));
+            return;
+        }
+        var offered = new Dictionary<string, object?>
+        {
+            ["Process"] = window.ProcessName, ["TargetLength"] = target.OriginalText.Length,
+            ["Multiline"] = target.OriginalText.Contains('\n'), ["Diagnostic"] = diagnostic
+        };
+        timing.AddTo(offered);
+        _ = _logger.WriteAsync("ManualCorrectionOffered", offered);
         _offer.Offer(target.OriginalText, point, () => CorrectAsync(target));
     }
 
@@ -64,9 +84,12 @@ public sealed partial class ManualCorrectionService
         var window = _foreground.GetCurrent();
         if (!_exclusions.IsAutocorrectAllowed(window.ProcessName)) return;
         var point = new CaretPositionService().GetCaretScreenPosition(window.WindowHandle);
-        if (!TryCapture(window, null, out var target))
+        if (!TryCapture(window, null, out var target, out var diagnostic))
         {
-            _status.ShowMessage("Select text or place the caret in a word first.", point);
+            _ = _logger.WriteAsync("ManualCorrectionCaptureFailed", new Dictionary<string, object?>
+                { ["Process"] = window.ProcessName, ["Diagnostic"] = diagnostic });
+            _status.ShowMessage(ManualSelectionPolicy.CaptureMessage(diagnostic) ??
+                "Click the reply editor, select text, and try Ctrl+Alt+C again.", point, TimeSpan.FromSeconds(5));
             return;
         }
         _ = CorrectAsync(target);
@@ -74,32 +97,82 @@ public sealed partial class ManualCorrectionService
 
     public void DismissOffer() => _offer.Dismiss();
 
-    public void ActivateOfferAt(System.Windows.Point point) => _offer.TryInvokeAt(point);
+    public void ActivateOfferAt(System.Windows.Point point)
+    {
+        if (!_offer.TryInvokeAt(point)) _offer.Dismiss();
+    }
 
-    private static bool TryCapture(WindowIdentity window, System.Windows.Point? point, out ManualCorrectionTarget target)
+    internal void RememberFocusedEditor(WindowIdentity window, FocusedControlIdentity focus)
+    {
+        if (focus.IsPassword || !focus.IsEditable || focus.RuntimeId is null) return;
+        lock (_editorGate)
+            if (_lastEditor is { } previous && previous.Window.WindowHandle == window.WindowHandle &&
+                previous.Window.ProcessId == window.ProcessId && previous.Id == focus.RuntimeId) return;
+        var element = _focused.LastObservedElement;
+        if (element is null) return;
+        try
+        {
+            // Do not cache arbitrary read-only browser documents as editors.
+            if (element.Current.IsPassword || element.Current.ControlType != ControlType.Edit ||
+                !string.Equals(SafeRuntimeId(element), focus.RuntimeId, StringComparison.Ordinal) ||
+                !element.TryGetCurrentPattern(TextPattern.Pattern, out _)) return;
+            lock (_editorGate) _lastEditor = (element, window, focus.RuntimeId);
+        }
+        catch (Exception ex) when (IsAccessibilityFailure(ex)) { }
+    }
+
+    private bool TryCapture(WindowIdentity window, System.Windows.Point? point, out ManualCorrectionTarget target,
+        out string diagnostic)
     {
         target = null!;
+        diagnostic = "focused-editor-unavailable";
         try
         {
             var element = AutomationElement.FocusedElement;
-            return element is not null && TryCaptureFromElement(element, window, point, out target);
+            if (element is not null && TryCaptureFromElement(element, window, point, out target, out diagnostic))
+                return true;
+            if (diagnostic is "length" or "unsupported-control") return false;
+            // A native context menu can move accessibility focus away from the
+            // editor before RightButtonUp. Reuse only the remembered live editor
+            // in this exact window, and only if this click is inside its bounds.
+            (AutomationElement Element, WindowIdentity Window, string Id)? remembered;
+            lock (_editorGate) remembered = _lastEditor;
+            if (point is { } location && remembered is { } cached &&
+                cached.Window.WindowHandle == window.WindowHandle && cached.Window.ProcessId == window.ProcessId &&
+                cached.Id == SafeRuntimeId(cached.Element) &&
+                cached.Element.Current.BoundingRectangle.Contains(location) &&
+                ElementBelongsToWindow(cached.Element, window) &&
+                TryCaptureFromElement(cached.Element, window, point, out target, out diagnostic))
+            {
+                diagnostic = "remembered-editor-confirmed";
+                return true;
+            }
+            return false;
         }
         catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException or UnauthorizedAccessException or ArgumentException)
         {
+            diagnostic = "capture-exception:" + ex.GetType().Name;
             return false;
         }
     }
 
     internal static bool TryCaptureFromElement(AutomationElement element, WindowIdentity window,
         System.Windows.Point? point, out ManualCorrectionTarget target)
+        => TryCaptureFromElement(element, window, point, out target, out _);
+
+    internal static bool TryCaptureFromElement(AutomationElement element, WindowIdentity window,
+        System.Windows.Point? point, out ManualCorrectionTarget target, out string diagnostic)
     {
         target = null!;
+        diagnostic = "text-pattern-unavailable";
         try
         {
             if (element.Current.IsPassword ||
                 !element.TryGetCurrentPattern(TextPattern.Pattern, out var raw) || raw is not TextPattern pattern) return false;
+            if (point is { } pointer && !element.Current.BoundingRectangle.Contains(pointer))
+            { diagnostic = "point-outside-editor"; return false; }
             var selection = pattern.GetSelection();
-            if (selection.Length != 1) return false;
+            if (selection.Length != 1) { diagnostic = "selection-unavailable"; return false; }
             TextPatternRange range;
             var selected = selection[0].GetText(-1);
             if (selection[0].CompareEndpoints(TextPatternRangeEndpoint.Start, selection[0], TextPatternRangeEndpoint.End) != 0 &&
@@ -107,7 +180,9 @@ public sealed partial class ManualCorrectionService
                 (point is null || RangeContainsPoint(selection[0], point.Value)))
             {
                 range = selection[0].Clone();
-                if (!TrimRange(range, selected, out selected)) return false;
+                if (selected.Trim().Length > ManualSelectionPolicy.MaximumCharacters)
+                { diagnostic = "length"; return false; }
+                if (!TrimRange(range, selected, out selected)) { diagnostic = "range-trim-unconfirmed"; return false; }
             }
             else
             {
@@ -116,16 +191,21 @@ public sealed partial class ManualCorrectionService
                 if (point is { } clicked && !RangeContainsPoint(range, clicked) &&
                     TryGetRangeFromNativePoint(element, pattern, clicked, out var nativeRange))
                     range = nativeRange;
+                if (point is { } wordPoint && !RangeContainsPoint(range, wordPoint))
+                { diagnostic = "point-outside-word"; return false; }
                 var expanded = range.GetText(-1);
                 var match = Word().Match(expanded);
-                if (!match.Success || !TrimRange(range, expanded, out selected, match.Index, match.Length)) return false;
+                if (!match.Success || !TrimRange(range, expanded, out selected, match.Index, match.Length))
+                { diagnostic = "word-unavailable"; return false; }
             }
-            if (selected.Length is < 2 or > 300 || selected.Any(char.IsControl)) return false;
+            diagnostic = ManualSelectionPolicy.Validate(selected);
+            if (diagnostic != "valid") return false;
             target = new(element, range, selected, window, string.Join('.', element.GetRuntimeId()), point);
             return true;
         }
         catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException or UnauthorizedAccessException or ArgumentException)
         {
+            diagnostic = "capture-exception:" + ex.GetType().Name;
             return false;
         }
     }
@@ -135,13 +215,14 @@ public sealed partial class ManualCorrectionService
         var contentStart = start ?? value.TakeWhile(char.IsWhiteSpace).Count();
         var contentLength = length ?? value.Trim().Length;
         if (contentLength <= 0) { trimmed = string.Empty; return false; }
-        var trailing = value.Length - contentStart - contentLength;
-        if (contentStart > 0 && range.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, contentStart) != contentStart)
+        var leadingUnits = NormalizeNewlines(value[..contentStart]).Length;
+        var trailingUnits = NormalizeNewlines(value[(contentStart + contentLength)..]).Length;
+        if (leadingUnits > 0 && range.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, leadingUnits) != leadingUnits)
         { trimmed = string.Empty; return false; }
-        if (trailing > 0 && range.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, -trailing) != -trailing)
+        if (trailingUnits > 0 && range.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, -trailingUnits) != -trailingUnits)
         { trimmed = string.Empty; return false; }
-        trimmed = value.Substring(contentStart, contentLength);
-        return true;
+        trimmed = NormalizeNewlines(value.Substring(contentStart, contentLength));
+        return string.Equals(NormalizeNewlines(range.GetText(-1)), trimmed, StringComparison.Ordinal);
     }
 
     private static bool RangeContainsPoint(TextPatternRange range, System.Windows.Point point)
@@ -255,16 +336,17 @@ public sealed partial class ManualCorrectionService
                     : "Spelling correction is temporarily unavailable.");
                 return;
             }
-            if (!result.ShouldReplace)
+            if (!result.ShouldReplace || validation.IsNoChange)
             {
                 await _logger.WriteAsync("ManualCorrectionNoChange", new Dictionary<string, object?>
                 {
                     ["Uncertain"] = result.Uncertain, ["ReasonProvided"] = !string.IsNullOrWhiteSpace(result.Reason),
+                    ["ModelRequestedChange"] = result.ShouldReplace, ["Validation"] = validation.Reason,
                     ["CurrentInputVersion"] = _clock.Current
                 });
                 ShowStatus(target, result.Uncertain
                     ? "Not corrected: " + CleanReason(result.Reason)
-                    : "No spelling correction was needed.");
+                    : ValidationMessage(validation.Reason));
                 return;
             }
             if (!validation.IsValid)
@@ -302,18 +384,16 @@ public sealed partial class ManualCorrectionService
                     return new MutationAttempt<TextReplacementResult>(applyResult,
                         applyResult == TextReplacementResult.Applied
                             ? $"{refreshDiagnostic} | {applyDiagnostic}"
-                            : applyDiagnostic);
+                            : applyDiagnostic,
+                        OriginalTextChanged: applyResult == TextReplacementResult.TextChanged,
+                        CurrentnessLost: applyResult == TextReplacementResult.Stale);
                 },
                 applyResult => applyResult == TextReplacementResult.Applied,
-                (applyResult, diagnostic) => applyResult == TextReplacementResult.Stale ||
-                                             SendInputService.CanSafelyRetry(target.OriginalText, diagnostic),
+                (_, diagnostic) => SendInputService.CanSafelyRetry(target.OriginalText, diagnostic),
                 CancellationToken.None);
             if (!mutation.Succeeded)
             {
                 var replacementResult = mutation.LastResult ?? TextReplacementResult.EditorUnavailable;
-                var effectiveStopReason = replacementResult == TextReplacementResult.Stale
-                    ? MutationStopReason.CurrentnessLost
-                    : mutation.StopReason;
                 var replacementDiagnostic = mutation.Diagnostics.Count == 0
                     ? "stage=safety-check-changed"
                     : string.Join(" || ", mutation.Diagnostics);
@@ -327,8 +407,8 @@ public sealed partial class ManualCorrectionService
                     ["CurrentInputVersion"] = _clock.Current,
                     ["InputChanged"] = _clock.Current != operationVersion,
                     ["WindowMatches"] = _foreground.Matches(target.Window.WindowHandle, target.Window.ProcessId),
-                    ["MutationStopReason"] = effectiveStopReason.ToString(),
-                    ["MutationMayHaveOccurred"] = mutation.ShouldInvalidateTrackedText,
+                    ["MutationStopReason"] = mutation.StopReason.ToString(),
+                    ["MutationMayHaveOccurred"] = mutation.StopReason == MutationStopReason.AmbiguousMutation,
                     ["AutomaticRecovery"] = automaticallyRecovered,
                     ["Diagnostic"] = replacementDiagnostic,
                     ["ResponseRetryAttempted"] = responseRetryAttempted,
@@ -336,7 +416,7 @@ public sealed partial class ManualCorrectionService
                 });
                 ShowStatus(target, automaticallyRecovered
                     ? "The correction failed, but Spellchecker automatically restored your original text."
-                    : effectiveStopReason switch
+                    : mutation.StopReason switch
                 {
                     MutationStopReason.CurrentnessLost =>
                         "Correction cancelled because new input, focus, or editor state changed.",
@@ -394,30 +474,26 @@ public sealed partial class ManualCorrectionService
                 // browser chrome. The explicit manual request still names a live
                 // range in one editor. Restore only that captured editor, while no
                 // new input has occurred and its original window is foreground.
-                if (canRestoreFocus is not null && canRestoreFocus() &&
-                    NativeMethods.GetForegroundWindow() == target.Window.WindowHandle &&
-                    TargetBelongsToWindow(target) && TryValidateCapturedTarget(target, out _) &&
+                var windowConfirmed = NativeMethods.GetForegroundWindow() == target.Window.WindowHandle &&
+                    TargetBelongsToWindow(target);
+                var rangeConfirmed = TryValidateCapturedTarget(target, out _);
+                var restoreAttempted = false;
+                if (canRestoreFocus is not null && canRestoreFocus() && windowConfirmed && rangeConfirmed &&
                     canRestoreFocus())
                 {
+                    restoreAttempted = true;
                     target.Element.SetFocus();
-                    var deadline = Environment.TickCount64 + 150;
-                    do
-                    {
-                        if (!canRestoreFocus())
-                        {
-                            diagnostic = "stage=refresh-stale mutationAttempted=False";
-                            return false;
-                        }
-                        focused = AutomationElement.FocusedElement;
-                        candidates = focused is null ? [] : SendInputService.ReplacementCandidates(focused).ToArray();
-                        if (ContainsTargetEditor(candidates, target)) { focusRestored = true; break; }
-                        if (Environment.TickCount64 >= deadline) break;
-                        Thread.Sleep(10);
-                    } while (true);
+                    focusRestored = WaitForTargetFocus(target, canRestoreFocus, out focused);
+                    candidates = focused is null ? [] : SendInputService.ReplacementCandidates(focused).ToArray();
                 }
+                if (canRestoreFocus is not null && !canRestoreFocus())
+                { diagnostic = "stage=refresh-stale mutationAttempted=False"; return false; }
                 if (!ContainsTargetEditor(candidates, target))
                 {
-                    diagnostic = $"stage=refresh-focused-editor-changed mutationAttempted=False {DescribeFocus(focused, target)}";
+                    diagnostic = $"stage=refresh-focused-editor-changed mutationAttempted=False " +
+                        $"windowConfirmed={windowConfirmed} rangeConfirmed={rangeConfirmed} " +
+                        $"focusRestoreAttempted={restoreAttempted} " +
+                        DescribeFocus(focused, target);
                     return false;
                 }
             }
@@ -462,6 +538,22 @@ public sealed partial class ManualCorrectionService
         candidates.Any(candidate => string.Equals(SafeRuntimeId(candidate), target.FocusedElementId,
             StringComparison.Ordinal));
 
+    private static bool WaitForTargetFocus(ManualCorrectionTarget target, Func<bool> stillCurrent,
+        out AutomationElement? focused)
+    {
+        focused = null;
+        var deadline = Environment.TickCount64 + 150;
+        do
+        {
+            if (!stillCurrent()) return false;
+            focused = AutomationElement.FocusedElement;
+            if (focused is not null && ContainsTargetEditor(SendInputService.ReplacementCandidates(focused), target))
+                return true;
+            if (Environment.TickCount64 >= deadline) return false;
+            Thread.Sleep(10);
+        } while (true);
+    }
+
     internal static bool TargetEditorIsFocused(ManualCorrectionTarget target)
     {
         try
@@ -474,13 +566,19 @@ public sealed partial class ManualCorrectionService
     }
 
     private static bool TargetBelongsToWindow(ManualCorrectionTarget target)
+        => ElementBelongsToWindow(target.Element, target.Window);
+
+    private static bool ElementBelongsToWindow(AutomationElement element, WindowIdentity window)
     {
-        var current = target.Element;
-        for (var depth = 0; current is not null && depth < 32; depth++)
+        var current = element;
+        // Gmail threads can contain many raw DOM wrappers. The control view skips
+        // non-control wrappers while retaining the actual owning native window.
+        // Ownership still requires the exact captured HWND and process ID.
+        for (var depth = 0; current is not null && depth < 64; depth++)
         {
-            if (new IntPtr(current.Current.NativeWindowHandle) == target.Window.WindowHandle)
-                return current.Current.ProcessId == target.Window.ProcessId;
-            current = TreeWalker.RawViewWalker.GetParent(current);
+            if (new IntPtr(current.Current.NativeWindowHandle) == window.WindowHandle)
+                return current.Current.ProcessId == window.ProcessId;
+            current = TreeWalker.ControlViewWalker.GetParent(current);
         }
         return false;
     }
@@ -520,6 +618,9 @@ public sealed partial class ManualCorrectionService
         }
     }
 
+    private static bool IsAccessibilityFailure(Exception exception) => exception is ElementNotAvailableException or
+        InvalidOperationException or COMException or UnauthorizedAccessException or ArgumentException;
+
     private static string NormalizeNewlines(string value) =>
         value.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
@@ -534,13 +635,19 @@ public sealed partial class ManualCorrectionService
         TextReplacementResult.TextChanged =>
             "The word is no longer at its original location, so no text was changed.",
         TextReplacementResult.ClipboardUnavailable =>
-            "Correction could not access the clipboard. Your text and cursor were restored.",
+            "Spellchecker could not access the clipboard. No correction was inserted.",
+        TextReplacementResult.InputBusy =>
+            "Another Spellchecker edit was still finishing. No correction was inserted.",
+        TextReplacementResult.KeysHeld =>
+            "A key was still held when the correction was ready. No correction was inserted.",
+        TextReplacementResult.RangeUnavailable =>
+            "Spellchecker could not locate the original text safely. Select it and try Ctrl+Alt+C.",
         TextReplacementResult.SelectionUnavailable =>
             diagnostic?.Contains("focusMatch=False", StringComparison.OrdinalIgnoreCase) == true
                 ? "The editor did not regain focus in time. Nothing was changed; please try again."
-                : "The editor did not confirm the text selection after three attempts. Nothing was changed; please try again.",
+                : "The editor did not confirm the exact text selection. No correction was inserted.",
         TextReplacementResult.PasteFailed =>
-            "The correction could not be inserted. Your text and cursor were restored.",
+            "The editor could not confirm the paste. Spellchecker stopped to avoid duplicating text.",
         _ => "The editor became unavailable. No correction was applied."
     };
 
@@ -553,6 +660,7 @@ public sealed partial class ManualCorrectionService
 
     internal static string ValidationMessage(string reason) => reason switch
     {
+        "no-change" => "No spelling correction was suggested.",
         "edit-ratio" => "Not corrected because the suggestion changed too much text.",
         "length" => "Not corrected because the suggestion changed the text length too much.",
         "protected-token" => "Not corrected because the suggestion changed a protected name or technical term.",
