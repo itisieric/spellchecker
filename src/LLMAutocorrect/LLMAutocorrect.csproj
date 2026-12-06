@@ -8,7 +8,7 @@
     <AssemblyName>LLMAutocorrect</AssemblyName>
     <AssemblyTitle>LLM Autocorrect</AssemblyTitle>
     <Product>LLM Autocorrect</Product>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <RootNamespace>LLMAutocorrect</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\Spellchecker.ico</ApplicationIcon>

@@ -38,6 +38,12 @@ if (args.Contains("--uia-replacement-smoke", StringComparer.Ordinal))
     return RunUiaReplacementSmoke(args.Contains("--wait-for-start", StringComparer.Ordinal));
 if (args.Contains("--recovery-smoke", StringComparer.Ordinal))
     return RunRecoverySmoke(args.Contains("--wait-for-start", StringComparer.Ordinal));
+if (args.Contains("--slow-ollama-response-smoke", StringComparer.Ordinal))
+{
+    ProviderTimeoutTests.OllamaWaitsForSlowResponse(TimeSpan.FromSeconds(11));
+    Console.WriteLine("PASS synthetic Ollama response after 11 seconds (past the old 10-second limit)");
+    return 0;
+}
 
 var tests = new (string Name, Action Run)[]
 {
@@ -74,6 +80,9 @@ var tests = new (string Name, Action Run)[]
     ("provider client enforces private mode before network access", ProviderClientEnforcesPrivateMode),
     ("provider schema is normalized for local engines", ProviderSchemaIsNormalized),
     ("Ollama correction uses structured local request", OllamaCorrectionUsesStructuredRequest),
+    ("Ollama retains its own cold-start deadline", ProviderTimeoutTests.OllamaKeepsColdStartDeadline),
+    ("Gemini times out its own request without changing shared client", ProviderTimeoutTests.GeminiHasOwnDeadline),
+    ("Gemini honors cancellation from newer input", ProviderTimeoutTests.GeminiHonorsCallerCancellation),
     ("local model release uses Ollama unload request", LocalOllamaModelRelease),
     ("resource release mode unloads only local Ollama requests", ResourceReleaseModeIsLocalOnly),
     ("OpenAI-compatible provider sends protected bearer token", OpenAiProviderUsesBearerToken),

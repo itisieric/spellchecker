@@ -75,6 +75,8 @@ For a provider on another computer, enter a LAN address such as `http://192.168.
 
 **Private Mode** permits only a provider reached through this computer's loopback address. It blocks LAN and cloud endpoints both in the UI coordinators and immediately before a network request.
 
+For an overnight idle investigation, `scripts/watch-local-ollama.ps1 -LogDirectory <existing-directory>` checks the configured loopback Ollama server and model once a minute for 24 hours. It records model residency before attempting an empty, local preload, respects **Keep model loaded** and the resource-release toggle, and does not unload another model or restart the server. A `stop-watch` file in the log directory stops the test early. The watcher does not run at Windows logon, prevent sleep, or keep running after the test window. Capture `ollama serve` stdout and stderr separately if you need to diagnose why a model unloaded.
+
 ## Install and update
 
 Download `LLMAutocorrect.exe` from the [latest stable release](https://github.com/itisieric/spellchecker/releases/latest) and keep it in a writable folder under your Windows account. The release is a single executable and still needs the .NET 8 Windows Desktop Runtime (x64). If replacing a previous copy, close Spellchecker and keep the same filename and shortcut path. Your settings, saved credentials, dictionary, and spelling history are separate from the executable.

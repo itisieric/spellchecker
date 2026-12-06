@@ -32,12 +32,15 @@ public sealed class GeminiClient : IDisposable
 {
     private readonly HttpClient _httpClient;
     private readonly bool _ownsClient;
+    private readonly TimeSpan _requestTimeout;
 
-    public GeminiClient(HttpClient? httpClient = null)
+    public GeminiClient(HttpClient? httpClient = null) : this(httpClient, TimeSpan.FromSeconds(10)) { }
+
+    internal GeminiClient(HttpClient? httpClient, TimeSpan requestTimeout)
     {
         _ownsClient = httpClient is null;
         _httpClient = httpClient ?? new HttpClient();
-        _httpClient.Timeout = TimeSpan.FromSeconds(10);
+        _requestTimeout = requestTimeout;
     }
 
     public async Task<JsonDocument> GenerateJsonAsync(
@@ -83,12 +86,27 @@ public sealed class GeminiClient : IDisposable
         };
         request.Headers.Add("x-goog-api-key", apiKey);
 
-        HttpResponseMessage response;
+        // A Gemini-specific deadline must not change the HTTP client also used by Ollama.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(_requestTimeout);
         try
         {
-            response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (!response.IsSuccessStatusCode)
+            {
+                var (providerStatus, providerMessage) = await ReadErrorAsync(response, deadline.Token);
+                throw CreateHttpFailure(response.StatusCode, providerStatus, providerMessage);
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
+            using var envelope = await JsonDocument.ParseAsync(stream, cancellationToken: deadline.Token);
+            if (!TryGetText(envelope.RootElement, out var json))
+                throw new ProviderUnavailableException("Gemini returned no structured candidate.",
+                    (int)response.StatusCode, "NO_CANDIDATE", true,
+                    "Gemini returned no usable correction. Please try again.", providerName: "Gemini");
+            return JsonDocument.Parse(json);
         }
-        catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
             throw new ProviderUnavailableException("Gemini request timed out.", null, "TIMEOUT", true,
                 "Gemini timed out. Please try again shortly.", ex, "Gemini");
@@ -97,22 +115,6 @@ public sealed class GeminiClient : IDisposable
         {
             throw new ProviderUnavailableException("Gemini network request failed.", null, "NETWORK_ERROR", true,
                 "Gemini could not be reached. Check your internet connection and try again.", ex, "Gemini");
-        }
-        using (response)
-        {
-        if (!response.IsSuccessStatusCode)
-        {
-            var (providerStatus, providerMessage) = await ReadErrorAsync(response, cancellationToken);
-            throw CreateHttpFailure(response.StatusCode, providerStatus, providerMessage);
-        }
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        using var envelope = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
-        if (!TryGetText(envelope.RootElement, out var json))
-            throw new ProviderUnavailableException("Gemini returned no structured candidate.",
-                (int)response.StatusCode, "NO_CANDIDATE", true,
-                "Gemini returned no usable correction. Please try again.", providerName: "Gemini");
-        return JsonDocument.Parse(json);
         }
     }
 
