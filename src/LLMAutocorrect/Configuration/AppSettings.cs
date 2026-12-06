@@ -89,6 +89,7 @@ public sealed class AppSettings
     // does not apply to a LAN Ollama endpoint.
     public bool ReleaseLocalModelResources { get; set; }
     public bool StartWithWindows { get; set; }
+    public bool AutomaticallyUpdateOnStartup { get; set; } = true;
     public CorrectionMode Mode { get; set; } = CorrectionMode.Conservative;
     public AutocompleteMode AutocompleteMode { get; set; } = AutocompleteMode.Normal;
     public AiProviderKind Provider { get; set; } = AiProviderKind.Ollama;

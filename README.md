@@ -75,6 +75,14 @@ For a provider on another computer, enter a LAN address such as `http://192.168.
 
 **Private Mode** permits only a provider reached through this computer's loopback address. It blocks LAN and cloud endpoints both in the UI coordinators and immediately before a network request.
 
+## Install and update
+
+Download `LLMAutocorrect.exe` from the [latest stable release](https://github.com/itisieric/spellchecker/releases/latest) and keep it in a writable folder under your Windows account. The release is a single executable and still needs the .NET 8 Windows Desktop Runtime (x64). If replacing a previous copy, close Spellchecker and keep the same filename and shortcut path. Your settings, saved credentials, dictionary, and spelling history are separate from the executable.
+
+**Settings → General** shows the installed version and the **Automatically update on startup** checkbox, which is on by default. The release build checks GitHub before starting keyboard monitoring. It only installs a newer stable release with the expected version and a matching SHA-256 digest from GitHub. If GitHub is unreachable, the download fails verification, or the install directory is locked, Spellchecker starts the existing build. It keeps one previous executable in `.spellchecker-update/previous.exe` after a successful update. No typed text, editor data, or AI credentials are sent to GitHub. Private Mode and the unchecked setting skip startup checks; local development builds are never overwritten.
+
+To publish a new version, bump `<Version>` in `src/LLMAutocorrect/LLMAutocorrect.csproj` and push the matching stable tag (for example `v1.1.1`). The Windows release workflow tests and packages the tagged source and attaches the executable to a stable GitHub Release. A source commit by itself does not trigger an update.
+
 ## Build and test
 
 The application icon is maintained as editable, font-independent artwork in

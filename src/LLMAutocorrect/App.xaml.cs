@@ -8,6 +8,7 @@ using LLMAutocorrect.Memory;
 using LLMAutocorrect.Providers;
 using LLMAutocorrect.Security;
 using LLMAutocorrect.UI;
+using LLMAutocorrect.Updates;
 using LLMAutocorrect.Windows;
 
 namespace LLMAutocorrect;
@@ -24,11 +25,25 @@ public partial class App : System.Windows.Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        _mutex = new Mutex(true, "Local\\LLMAutocorrect.Singleton", out var firstInstance);
-        _ownsMutex = firstInstance;
-        if (!firstInstance)
+        if (e.Args is [StartupUpdater.ProbeArgument, var version])
         {
-            System.Windows.MessageBox.Show("LLM Autocorrect is already running.", "LLM Autocorrect", MessageBoxButton.OK, MessageBoxImage.Information);
+            Shutdown(AppVersion.IsBundled && version == AppVersion.Current.ToString() ? 0 : 1);
+            return;
+        }
+        if (e.Args.FirstOrDefault() == StartupUpdater.ApplyArgument)
+        {
+            var updateLogger = new DiagnosticsLogger(new SettingsManager().DataDirectory);
+            Shutdown(Environment.ProcessPath is { } helper ? await StartupUpdater.ApplyFromHelperAsync(helper, e.Args, updateLogger) : 1);
+            return;
+        }
+
+        var afterUpdate = e.Args.Contains(StartupUpdater.SkipArgument, StringComparer.Ordinal);
+        _mutex = new Mutex(false, StartupUpdater.InstanceMutex);
+        _ownsMutex = StartupUpdater.TryOwn(_mutex, afterUpdate ? TimeSpan.FromSeconds(4) : TimeSpan.Zero);
+        if (!_ownsMutex)
+        {
+            if (!afterUpdate)
+                System.Windows.MessageBox.Show("LLM Autocorrect is already running.", "LLM Autocorrect", MessageBoxButton.OK, MessageBoxImage.Information);
             Shutdown();
             return;
         }
@@ -37,6 +52,13 @@ public partial class App : System.Windows.Application
         {
             var settings = new SettingsManager();
             await settings.LoadAsync();
+            var logger = new DiagnosticsLogger(settings.DataDirectory);
+            if (Environment.ProcessPath is { } executable && StartupUpdater.ShouldCheck(settings.Current, e.Args, AppVersion.IsBundled) &&
+                await StartupUpdater.TryHandOffAsync(executable, logger))
+            {
+                Shutdown();
+                return;
+            }
             var dictionary = new TechnicalDictionary(settings);
             await dictionary.LoadAsync();
             var memory = new WritingMemory(settings);
@@ -46,7 +68,6 @@ public partial class App : System.Windows.Application
             await commandHistory.LoadAsync();
             var spellingHistory = new SpellingHistory(settings);
             await spellingHistory.LoadAsync();
-            var logger = new DiagnosticsLogger(settings.DataDirectory);
 
             var clock = new InputVersionClock();
             var physicalKeys = new PhysicalKeyState();
@@ -121,6 +142,7 @@ public partial class App : System.Windows.Application
             await logger.WriteAsync("ApplicationStarted", new Dictionary<string, object?>
             {
                 ["TypingProtection"] = true,
+                ["Version"] = AppVersion.Current.ToString(),
                 ["InputTimingDiagnostics"] = true,
                 ["Provider"] = settings.Current.Provider.ToString(),
                 ["Model"] = settings.Current.ActiveProvider.Model,

@@ -34,6 +34,7 @@ internal static class DiagnosticMetadata
         return new()
         {
             ["SettingsVersion"] = settings.SettingsVersion,
+            ["AutomaticallyUpdateOnStartup"] = settings.AutomaticallyUpdateOnStartup,
             ["Provider"] = settings.Provider.ToString(),
             ["Model"] = profile.Model,
             ["EndpointScope"] = ProviderEndpointPolicy.TryValidate(profile.Endpoint, out var endpoint, out _)

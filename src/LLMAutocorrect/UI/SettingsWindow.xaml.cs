@@ -46,6 +46,8 @@ public partial class SettingsWindow : Window
         EnabledCheck.IsChecked = s.Enabled; AutocompleteCheck.IsChecked = s.AutocompleteEnabled;
         ManualRightClickCheck.IsChecked = s.ManualRightClickCorrectionEnabled;
         StartupCheck.IsChecked = s.StartWithWindows; PrivateModeCheck.IsChecked = s.PrivateMode;
+        AutoUpdateCheck.IsChecked = s.AutomaticallyUpdateOnStartup;
+        InstalledVersionText.Text = $"Spellchecker version {Updates.AppVersion.Current}";
         CorrectionModeCombo.SelectedItem = s.Mode; AutocompleteModeCombo.SelectedItem = s.AutocompleteMode;
         foreach (var kind in Enum.GetValues<AiProviderKind>())
             _providerDrafts[kind] = s.GetProvider(kind).Clone();
@@ -83,6 +85,7 @@ public partial class SettingsWindow : Window
         s.Enabled = EnabledCheck.IsChecked == true; s.AutocompleteEnabled = AutocompleteCheck.IsChecked == true;
         s.ManualRightClickCorrectionEnabled = ManualRightClickCheck.IsChecked == true;
         s.PrivateMode = PrivateModeCheck.IsChecked == true; s.StartWithWindows = StartupCheck.IsChecked == true;
+        s.AutomaticallyUpdateOnStartup = AutoUpdateCheck.IsChecked == true;
         s.Mode = (CorrectionMode)(CorrectionModeCombo.SelectedItem ?? CorrectionMode.Conservative);
         s.AutocompleteMode = (AutocompleteMode)(AutocompleteModeCombo.SelectedItem ?? AutocompleteMode.Normal);
         CaptureCurrentProviderDraft();
