@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag (for example, v1.1.0)
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -16,10 +22,19 @@ jobs:
   release:
     runs-on: windows-2022
     timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
+      - name: Validate stable tag
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'A stable release tag is required.'
+          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '8.0.x'
@@ -28,7 +43,7 @@ jobs:
         run: |
           $project = [xml](Get-Content -Raw 'src/LLMAutocorrect/LLMAutocorrect.csproj')
           $version = $project.Project.PropertyGroup.Version
-          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or $env:GITHUB_REF_NAME -cne "v$version") {
+          if ($env:RELEASE_TAG -cne "v$version") {
             throw 'The release tag must match the stable version in the project file.'
           }
           ./scripts/build.ps1 -Configuration Release
@@ -39,7 +54,7 @@ jobs:
           dotnet publish src/LLMAutocorrect/LLMAutocorrect.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o artifacts/release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = Get-Item 'artifacts/release/LLMAutocorrect.exe'
-          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $version = $env:RELEASE_TAG.Substring(1)
           if ($exe.VersionInfo.FileVersion -cne "$version.0" -or $exe.Length -le 0 -or $exe.Length -gt 32MB) {
             throw 'Unexpected executable version or size.'
           }
@@ -51,5 +66,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME 'artifacts/release/LLMAutocorrect.exe' --repo $env:GITHUB_REPOSITORY --verify-tag --title "Spellchecker $env:GITHUB_REF_NAME" --generate-notes
+          gh release create $env:RELEASE_TAG 'artifacts/release/LLMAutocorrect.exe' --repo $env:GITHUB_REPOSITORY --verify-tag --title "Spellchecker $env:RELEASE_TAG" --generate-notes
           exit $LASTEXITCODE

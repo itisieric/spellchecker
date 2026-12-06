@@ -81,7 +81,7 @@ Download `LLMAutocorrect.exe` from the [latest stable release](https://github.co
 
 **Settings → General** shows the installed version and the **Automatically update on startup** checkbox, which is on by default. The release build checks GitHub before starting keyboard monitoring. It only installs a newer stable release with the expected version and a matching SHA-256 digest from GitHub. If GitHub is unreachable, the download fails verification, or the install directory is locked, Spellchecker starts the existing build. It keeps one previous executable in `.spellchecker-update/previous.exe` after a successful update. No typed text, editor data, or AI credentials are sent to GitHub. Private Mode and the unchecked setting skip startup checks; local development builds are never overwritten.
 
-To publish a new version, bump `<Version>` in `src/LLMAutocorrect/LLMAutocorrect.csproj` and push the matching stable tag (for example `v1.1.1`). The Windows release workflow tests and packages the tagged source and attaches the executable to a stable GitHub Release. A source commit by itself does not trigger an update.
+To publish a new version, bump `<Version>` in `src/LLMAutocorrect/LLMAutocorrect.csproj`, push the source changes, then push the matching stable tag (for example `v1.1.1`). The Windows release workflow tests and packages the tagged source and attaches the executable to a stable GitHub Release. If the tag already exists but the release was not published, run **Publish Windows release** manually from GitHub Actions with that tag. A source commit by itself does not trigger an update.
 
 ## Build and test
 
